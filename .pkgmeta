@@ -1,0 +1,16 @@
+package-as: ForeverAuctionUpgrades
+
+enable-nolib-creation: no
+
+move-folders:
+  ForeverAuctionUpgrades/ForeverAuctionUpgrades: ForeverAuctionUpgrades
+
+ignore:
+  - README.md
+  - CHANGELOG.md
+  - CONTRIBUTING.md
+  - assets
+  - scripts
+  - tests
+  - .github
+  - .gitignore

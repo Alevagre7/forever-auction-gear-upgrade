@@ -1,0 +1,21 @@
+## Interface: 16001
+## Title: Forever Auction Upgrades
+## Notes: Scans the Auction House for gear upgrades using Forever Leveling BiS.
+## Author: Alevagre7
+## Version: 0.1.0
+## IconTexture: Interface\AddOns\ForeverAuctionUpgrades\Media\Icon
+## AddonCompartmentFunc: ForeverAuctionUpgrades_OnAddonCompartmentClick
+## Category: Auctions
+## X-Category: Auction & Economy
+## X-License: MIT
+## X-Website: https://github.com/Alevagre7/forever-auction-gear-upgrade
+# ## X-Curse-Project-ID: YOUR_CURSEFORGE_PROJECT_ID
+## OptionalDeps: ForeverLevelingBiS
+## SavedVariables: ForeverAuctionUpgradesDB
+## SavedVariablesPerCharacter: ForeverAuctionUpgradesCharDB
+
+Core.lua
+Character.lua
+Evaluator.lua
+Scanner.lua
+UI.lua
