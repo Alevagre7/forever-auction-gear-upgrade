@@ -9,7 +9,7 @@
 ## X-Category: Auction & Economy
 ## X-License: MIT
 ## X-Website: https://github.com/Alevagre7/forever-auction-gear-upgrade
-# ## X-Curse-Project-ID: YOUR_CURSEFORGE_PROJECT_ID
+## X-Curse-Project-ID: 1882999
 ## OptionalDeps: ForeverLevelingBiS
 ## SavedVariables: ForeverAuctionUpgradesDB
 ## SavedVariablesPerCharacter: ForeverAuctionUpgradesCharDB
