@@ -80,6 +80,50 @@ local function resetEnvironment()
     Mock.getItemInfoCalls = 0
     Mock.flbScoreItemCalls = 0
     Mock.inCombat = false
+    Mock.ldbObjects = {}
+    Mock.dbIconRegistered = {}
+    Mock.dbIconHidden = {}
+    Mock.dbIconShowCalls = 0
+    Mock.dbIconHideCalls = 0
+
+    local mockLDB = {
+        NewDataObject = function(_, name, obj)
+            Mock.ldbObjects[name] = obj
+            return obj
+        end,
+        GetDataObjectByName = function(_, name)
+            return Mock.ldbObjects[name]
+        end,
+    }
+    local mockDBIcon = {
+        Register = function(_, name, obj, db)
+            Mock.dbIconRegistered[name] = { obj = obj, db = db }
+            Mock.dbIconHidden[name] = db and db.hide == true or false
+        end,
+        IsRegistered = function(_, name)
+            return Mock.dbIconRegistered[name] ~= nil
+        end,
+        Refresh = function(_, name, db)
+            if Mock.dbIconRegistered[name] then
+                Mock.dbIconRegistered[name].db = db
+            end
+        end,
+        Hide = function(_, name)
+            Mock.dbIconHidden[name] = true
+            Mock.dbIconHideCalls = Mock.dbIconHideCalls + 1
+        end,
+        Show = function(_, name)
+            Mock.dbIconHidden[name] = false
+            Mock.dbIconShowCalls = Mock.dbIconShowCalls + 1
+        end,
+    }
+    LibStub = {
+        GetLibrary = function(_, name)
+            if name == "LibDataBroker-1.1" then return mockLDB end
+            if name == "LibDBIcon-1.0" then return mockDBIcon end
+            return nil
+        end,
+    }
 
     Mock.playerClass = "WARRIOR"
     Mock.playerLevel = 40
@@ -673,6 +717,7 @@ local TOC_FILES = {
     "ForeverAuctionUpgrades/Character.lua",
     "ForeverAuctionUpgrades/Evaluator.lua",
     "ForeverAuctionUpgrades/Scanner.lua",
+    "ForeverAuctionUpgrades/Minimap.lua",
     "ForeverAuctionUpgrades/UI.lua",
 }
 
@@ -1709,7 +1754,8 @@ test("G6: Slot 2-column dropdown list UI, close triggers (toggle/click/Escape/Hi
     headBtn:GetScript("OnClick")(headBtn)
 
     assertEq(NS.GetOption("slotFilter"), "HEAD", "Clicking HEAD option must update slotFilter")
-    assertEq(NS.UI.slotButton:GetText(), "Slot: Head v", "slotButton label must update with dropdown indicator")
+    assertEq(NS.UI.slotButton:GetText(), "Slot: Head", "slotButton label must update cleanly without literal ' v'")
+    assertTrue(NS.UI.slotButton.arrowTex ~= nil, "slotButton must have native arrowTex")
     assertFalse(NS.UI.dropdownMenu:IsShown(), "Dropdown must close after selecting an option")
     assertEq(#NS.UI.results, 1, "RefreshResults must filter results to HEAD")
     assertEq(NS.UI.results[1].itemID, 1001)
@@ -1732,15 +1778,24 @@ test("G6: Slot 2-column dropdown list UI, close triggers (toggle/click/Escape/Hi
     NS.UI:Hide()
     assertFalse(NS.UI.dropdownMenu:IsShown(), "UI:Hide() must close open dropdown")
 
-    -- fastScanCheck toggles fastScan option & propagates into BuildScanOptions
+    -- scanModeButton & depthButton dropdowns persist options and propagate into BuildScanOptions
     NS.UI:Show()
-    assertFalse(NS.GetOption("fastScan"))
-    NS.UI.fastScanCheck:SetChecked(true)
-    NS.UI.fastScanCheck:GetScript("OnClick")(NS.UI.fastScanCheck)
-    assertTrue(NS.GetOption("fastScan"), "fastScanCheck must persist fastScan=true")
+    assertEq(NS.GetOption("scanMode"), "BALANCED")
+    assertEq(NS.GetOption("detailLimit"), 0)
+    assertTrue(NS.UI.depthButton:IsEnabled(), "depthButton enabled in BALANCED mode")
+
+    NS.UI:SelectScanMode("FAST")
+    assertEq(NS.GetOption("scanMode"), "FAST")
+    assertFalse(NS.UI.depthButton:IsEnabled(), "depthButton must be disabled in FAST mode")
+
+    NS.UI:SelectScanMode("EXACT")
+    assertTrue(NS.UI.depthButton:IsEnabled(), "depthButton enabled in EXACT mode")
+    NS.UI:SelectDetailLimit(200)
+    assertEq(NS.GetOption("detailLimit"), 200)
 
     local scanOpts = NS.UI:BuildScanOptions()
-    assertTrue(scanOpts.fastScan, "BuildScanOptions must include fastScan=true")
+    assertEq(scanOpts.scanMode, "EXACT", "BuildScanOptions must include scanMode")
+    assertEq(scanOpts.maxDetailQueries, 200, "BuildScanOptions must include maxDetailQueries")
     assertEq(scanOpts.slotFilter, "HEAD", "BuildScanOptions must include slotFilter")
     assertTrue(scanOpts.dedupeByItem, "BuildScanOptions must include dedupeByItem")
 end)
@@ -1766,6 +1821,238 @@ test("H1: Icon textures, Addon Compartment toggle, and UI headerIcon setup", fun
     assertTrue(NS.UI.panel:IsShown(), "AddonCompartmentClick should show UI when hidden")
     ForeverAuctionUpgrades_OnAddonCompartmentClick()
     assertFalse(NS.UI.panel:IsShown(), "AddonCompartmentClick should hide UI when shown")
+end)
+
+-- I. v0.1.1 Fixes: Minimap LDB/LibDBIcon, AH Reopen Button & Arrows, Uncapped Depth / FLB Pre-Pruning / Persistent Cache / Unified ScanMode
+test("I1: Minimap LDB + LibDBIcon registration, clicks, tooltip, /fau minimap toggle, and graceful LibStub=nil", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local ldbObj = Mock.ldbObjects["ForeverAuctionUpgrades"]
+    assertTrue(ldbObj ~= nil, "LDB launcher ForeverAuctionUpgrades must be registered")
+    assertEq(ldbObj.type, "launcher")
+    assertEq(ldbObj.icon, NS.EMBLEM_TEXTURE)
+    assertTrue(Mock.dbIconRegistered["ForeverAuctionUpgrades"] ~= nil, "LibDBIcon must register ForeverAuctionUpgrades")
+    assertFalse(ForeverAuctionUpgradesDB.minimap.hide)
+
+    -- Left-click toggles UI
+    assertFalse(NS.UI.panel:IsShown())
+    ldbObj.OnClick(nil, "LeftButton")
+    assertTrue(NS.UI.panel:IsShown(), "Minimap LeftButton should open UI")
+    ldbObj.OnClick(nil, "LeftButton")
+    assertFalse(NS.UI.panel:IsShown(), "Minimap LeftButton should hide UI")
+
+    -- Right-click when AH is open starts scan
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+    ldbObj.OnClick(nil, "RightButton")
+    assertTrue(NS.Scanner:IsScanning(), "Minimap RightButton at AH should start scan")
+    NS.Scanner:Cancel()
+
+    -- OnTooltipShow adds lines cleanly
+    local ttLines = {}
+    ldbObj.OnTooltipShow({ AddLine = function(_, line) table.insert(ttLines, line) end })
+    assertTrue(#ttLines >= 3, "Minimap tooltip should show title + click hints")
+
+    -- /fau minimap toggles ForeverAuctionUpgradesDB.minimap.hide and calls LibDBIcon:Hide/Show
+    SlashCmdList["FOREVERAUCTIONUPGRADES"]("minimap")
+    assertTrue(ForeverAuctionUpgradesDB.minimap.hide, "/fau minimap should hide minimap button")
+    assertEq(Mock.dbIconHideCalls, 1)
+    SlashCmdList["FOREVERAUCTIONUPGRADES"]("minimap")
+    assertFalse(ForeverAuctionUpgradesDB.minimap.hide, "2nd /fau minimap should show minimap button")
+    assertEq(Mock.dbIconShowCalls, 1)
+
+    -- Graceful when LibStub is missing
+    resetEnvironment()
+    LibStub = nil
+    local NS2 = loadAddon()
+    assertFalse(NS2.Minimap:Init(), "Minimap:Init should return false gracefully without LibStub")
+end)
+
+test("I2: AH Reopen Button visibility/click/close and crisp WoW dropdown arrow textures (no literal ' v')", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    assertTrue(NS.UI.reopenButton ~= nil, "UI.reopenButton must be created")
+    assertFalse(NS.UI.reopenButton:IsShown(), "reopenButton starts hidden when AH is closed")
+    assertEq(NS.UI.reopenButton.iconTex._texture, NS.EMBLEM_TEXTURE)
+
+    -- Open AH (panelOpen=true): panel shown, reopenButton hidden
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+    assertTrue(NS.UI.panel:IsShown())
+    assertFalse(NS.UI.reopenButton:IsShown(), "reopenButton must be hidden while panel is open")
+
+    -- Click X close button at AH: panel hides, panelOpen=false, reopenButton shows & one-time tip printed
+    local chatBefore = #Mock.chatLog
+    NS.UI.closeButton:GetScript("OnClick")(NS.UI.closeButton)
+    assertFalse(NS.UI.panel:IsShown())
+    assertFalse(NS.GetOption("panelOpen"))
+    assertTrue(NS.UI.reopenButton:IsShown(), "reopenButton must show when panel is closed at AH")
+    assertTrue(#Mock.chatLog > chatBefore, "Closing panel at AH should print one-time reopen tip")
+
+    -- Verify reopenButton is anchored to AuctionHouseFrame
+    local anchoredToAH = false
+    for i = 1, #NS.UI.reopenButton._points do
+        if NS.UI.reopenButton._points[i][2] == AuctionHouseFrame then
+            anchoredToAH = true
+        end
+    end
+    assertTrue(anchoredToAH, "reopenButton must anchor to AuctionHouseFrame")
+
+    -- Clicking reopenButton sets panelOpen=true, opens panel, hides reopenButton
+    NS.UI.reopenButton:GetScript("OnClick")(NS.UI.reopenButton)
+    assertTrue(NS.GetOption("panelOpen"))
+    assertTrue(NS.UI.panel:IsShown())
+    assertFalse(NS.UI.reopenButton:IsShown())
+
+    -- Close again (panelOpen=false) and verify AUCTION_HOUSE_CLOSED hides reopenButton
+    NS.UI.closeButton:GetScript("OnClick")(NS.UI.closeButton)
+    assertTrue(NS.UI.reopenButton:IsShown())
+    AuctionHouseFrame:Hide()
+    fireEvent("AUCTION_HOUSE_CLOSED")
+    assertFalse(NS.UI.reopenButton:IsShown(), "AUCTION_HOUSE_CLOSED must hide reopenButton")
+
+    -- Re-open AH while panelOpen=false -> reopenButton appears immediately
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+    assertFalse(NS.UI.panel:IsShown())
+    assertTrue(NS.UI.reopenButton:IsShown(), "reopenButton must show on AUCTION_HOUSE_SHOW when panelOpen=false")
+
+    -- All 6 dropdown buttons must have arrowTex and NO literal " v" suffix
+    local dropdownBtns = {
+        specButton = NS.UI.specButton,
+        slotButton = NS.UI.slotButton,
+        qualityButton = NS.UI.qualityButton,
+        lookAheadButton = NS.UI.lookAheadButton,
+        scanModeButton = NS.UI.scanModeButton,
+        depthButton = NS.UI.depthButton,
+    }
+    for name, btn in pairs(dropdownBtns) do
+        assertTrue(btn ~= nil, name .. " must exist")
+        assertTrue(btn.arrowTex ~= nil, name .. " must have arrowTex")
+        assertEq(btn.arrowTex._texture, "Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Up", name .. " arrowTex texture mismatch")
+        local txt = btn:GetText()
+        assertFalse(string.sub(txt, -2) == " v", name .. " must NOT contain literal ' v' suffix (got '" .. txt .. "')")
+    end
+end)
+
+test("I3: Uncapped Depth (All >80), explicit cap telemetry, FLB base-item pre-pruning, persistent suffixCache & unified scanMode", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Build 100 distinct suffix candidates for item 1002 (gain=+5.0 -> passes FLB pre-prune)
+    local hundredBrowse = {}
+    for i = 1, 100 do
+        local key = { itemID = 1002, itemLevel = 44, itemSuffix = 500 + i }
+        table.insert(hundredBrowse, { itemKey = key, minPrice = 10000 + i * 100, totalQuantity = 1 })
+        Mock.itemSearchResults["1002:" .. tostring(500 + i)] = {
+            {
+                itemKey = key,
+                itemLink = "|cff0070dd|Hitem:1002::::::" .. tostring(500 + i) .. "::40:::::|h[Tiger #" .. i .. "]|h|r",
+                buyoutAmount = 10000 + i * 100,
+                auctionID = 8000 + i,
+                quantity = 1,
+            },
+        }
+    end
+    Mock.browseResults = hundredBrowse
+    Mock.hasFullBrowse = true
+
+    -- 1) Default detailLimit=0 (All): ALL 100 inspected without 80-item truncation!
+    local allListings
+    NS.Scanner:StartBrowseScan({ scanMode = "BALANCED", maxDetailQueries = 0 }, nil, function(l) allListings = l end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+    for i = 1, 100 do
+        assertTrue(NS.Scanner:IsScanning())
+        fireEvent("ITEM_SEARCH_RESULTS_UPDATED", Mock.searchQueries[#Mock.searchQueries].itemKey)
+    end
+    assertFalse(NS.Scanner:IsScanning())
+    assertEq(#allListings, 100, "Uncapped depth (0) must inspect all 100 candidates without truncating at 80")
+    local stAll = NS.Scanner:GetLastScanStats()
+    assertEq(stAll.detailQueued, 100)
+    assertEq(stAll.detailInspected, 100)
+    assertEq(stAll.skippedByCap, 0)
+
+    -- 2) Explicit maxDetailQueries=20 caps at 20 and records skippedByCap=80
+    NS.Scanner:ClearCache()
+    Mock.searchQueries = {}
+    NS.Scanner:StartBrowseScan({ scanMode = "BALANCED", maxDetailQueries = 20 }, nil, function() end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+    for i = 1, 20 do
+        fireEvent("ITEM_SEARCH_RESULTS_UPDATED", Mock.searchQueries[#Mock.searchQueries].itemKey)
+    end
+    assertFalse(NS.Scanner:IsScanning())
+    local stCap = NS.Scanner:GetLastScanStats()
+    assertEq(stCap.detailQueued, 20)
+    assertEq(stCap.skippedByCap, 80)
+
+    -- 3) FLB base-item pre-pruning: nil (not loading) skipped; NEGATIVE gain (-15.0) KEPT for Stage 2!
+    NS.Scanner:ClearCache()
+    Mock.searchQueries = {}
+    Mock.flbGains[4001] = nil                        -- returns nil, false -> PRUNED
+    Mock.flbGains[4002] = { gain = -15.0, score = 1 } -- negative numeric gain -> KEPT!
+    local kPruned = { itemID = 4001, itemLevel = 40, itemSuffix = 701 }
+    local kNeg = { itemID = 4002, itemLevel = 40, itemSuffix = 702 }
+    Mock.browseResults = {
+        { itemKey = kPruned, minPrice = 5000, totalQuantity = 1 },
+        { itemKey = kNeg, minPrice = 6000, totalQuantity = 1 },
+    }
+    local negLink = "|cff1eff00|Hitem:4002::::::702::40:::::|h[Bear Greaves]|h|r"
+    Mock.itemSearchResults["4002:702"] = {
+        { itemKey = kNeg, itemLink = negLink, buyoutAmount = 6000, auctionID = 9901, quantity = 1 },
+    }
+    NS.Scanner:StartBrowseScan({ scanMode = "BALANCED" }, nil, function() end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+    assertEq(#Mock.searchQueries, 1, "Only negative-gain item 4002 should enter Stage 2; nil-gain 4001 must be pruned")
+    assertEq(Mock.searchQueries[1].itemKey.itemID, 4002)
+    fireEvent("ITEM_SEARCH_RESULTS_UPDATED", kNeg)
+    local stPrune = NS.Scanner:GetLastScanStats()
+    assertEq(stPrune.prunedByFLB, 1, "prunedByFLB must count the skipped nil-gain item")
+
+    -- 4) Persistent SavedVariables suffixCache survives simulated reload + /fau clearcache wipes it!
+    assertTrue(ForeverAuctionUpgradesDB.suffixCache["4002:40:702"] ~= nil, "Suffix link must persist in ForeverAuctionUpgradesDB.suffixCache")
+    assertEq(ForeverAuctionUpgradesDB.suffixCache["4002:40:702"].link, negLink)
+
+    -- Simulate full /reload by reloading Scanner.lua into a fresh NS while keeping ForeverAuctionUpgradesDB!
+    local savedDB = ForeverAuctionUpgradesDB
+    local savedCharDB = ForeverAuctionUpgradesCharDB
+    resetEnvironment()
+    ForeverAuctionUpgradesDB = savedDB
+    ForeverAuctionUpgradesCharDB = savedCharDB
+    Mock.flbGains[4002] = { gain = -15.0, score = 1 }
+    Mock.browseResults = {
+        { itemKey = kNeg, minPrice = 6000, totalQuantity = 1 },
+        { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, minPrice = 10000, totalQuantity = 1 },
+    }
+    Mock.hasFullBrowse = true
+    local NSReload = loadAddon()
+
+    -- 2nd scan after reload hits persistent cache with 0 Stage 2 queries!
+    local cachedListings
+    NSReload.Scanner:StartBrowseScan({ scanMode = "BALANCED" }, nil, function(l) cachedListings = l end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+    assertEq(#Mock.searchQueries, 0, "Persistent suffixCache must survive reload and yield 0 Stage 2 queries")
+    assertEq(NSReload.Scanner:GetLastScanStats().cacheHits, 1)
+    assertEq(#cachedListings, 2)
+
+    -- /fau clearcache wipes persistent suffixCache
+    SlashCmdList["FOREVERAUCTIONUPGRADES"]("clearcache")
+    assertEq(ForeverAuctionUpgradesDB.suffixCache["4002:40:702"], nil, "/fau clearcache must clear ForeverAuctionUpgradesDB.suffixCache")
+
+    -- 5) Unified scanMode: FAST (0 Stage 2) vs BALANCED (suffix only) vs EXACT (all surviving)
+    Mock.searchQueries = {}
+    NSReload.Scanner:StartBrowseScan({ scanMode = "FAST" }, nil, function() end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+    assertEq(#Mock.searchQueries, 0, "FAST mode must run 0 Stage 2 queries")
+    assertFalse(NSReload.Scanner:IsScanning())
+
+    Mock.searchQueries = {}
+    NSReload.Scanner:StartBrowseScan({ scanMode = "EXACT" }, nil, function() end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+    -- Both 4002 (suffix) AND 1001 (non-suffix) must be queued in EXACT mode!
+    assertEq(NSReload.Scanner:GetLastScanStats().detailQueued, 2, "EXACT mode must queue all surviving items (suffix + non-suffix)")
+    NSReload.Scanner:Cancel()
 end)
 
 -- ============================================================================

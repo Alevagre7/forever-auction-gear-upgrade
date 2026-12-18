@@ -5,22 +5,43 @@ local Scanner = {}
 NS.Scanner = Scanner
 
 local MAX_BROWSE_PAGES = 50
-local MAX_DETAIL_CANDIDATES = 500
-local DEFAULT_MAX_DETAIL_QUERIES = 80
+local MAX_DETAIL_CANDIDATES = 1000
+local DEFAULT_MAX_DETAIL_QUERIES = 0 -- 0 = All / uncapped (bounded by MAX_DETAIL_CANDIDATES)
 local MAX_DETAIL_PAGES_MULTI = 3
 local MAX_DETAIL_PAGES_DEDUPED = 1
-local SUFFIX_CACHE_TTL_SECONDS = 120
+local MAX_SUFFIX_CACHE_ENTRIES = 3000
 local PARTIAL_EMIT_INTERVAL = 3
 local RESPONSE_TIMEOUT_SECONDS = 8
 local THROTTLE_RETRY_SECONDS = 1
 local MAX_THROTTLE_RETRIES = 12
 local MAX_DROPPED_RETRIES = 2
 
--- Session-scoped cache for random-suffix itemLinks: ["itemID:itemSuffix"] = { itemLink, time }
-local suffixLinkCache = {}
+-- Fallback in-memory cache used only if ForeverAuctionUpgradesDB is not yet initialized
+local fallbackSuffixCache = {}
+local suffixCacheRef = nil
+local suffixCacheCount = 0
+
+local function NewScanStats(scanMode)
+    return {
+        scanMode = scanMode or "BALANCED",
+        browseTotalSeen = 0,
+        prunedBySlot = 0,
+        prunedByKeyInfo = 0,
+        prunedByFLB = 0,
+        cacheHits = 0,
+        detailCandidates = 0,
+        detailQueued = 0,
+        detailInspected = 0,
+        skippedByCap = 0,
+        rawCount = 0,
+    }
+end
+
+local lastScanStats = NewScanStats("BALANCED")
 
 local state = {
     mode = "IDLE", -- "IDLE", "BROWSE", "DETAIL", "SINGLE_DETAIL"
+    scanMode = "BALANCED", -- "BALANCED", "FAST", "EXACT", "WISHLIST"
     opts = nil,
     onProgress = nil,
     onComplete = nil,
@@ -33,6 +54,7 @@ local state = {
     browseTotalSeen = 0,
     browsePages = 0,
     budgetCutoffReached = false,
+    flbPruneCache = nil,
 
     -- Stage 2 (Detail / WishList / Single)
     detailQueue = nil,
@@ -61,6 +83,7 @@ local FinishScan
 local function ResetState()
     state.timerToken = state.timerToken + 1
     state.mode = "IDLE"
+    state.scanMode = "BALANCED"
     state.opts = nil
     state.onProgress = nil
     state.onComplete = nil
@@ -72,6 +95,7 @@ local function ResetState()
     state.browseTotalSeen = 0
     state.browsePages = 0
     state.budgetCutoffReached = false
+    state.flbPruneCache = nil
 
     state.detailQueue = nil
     state.detailQueuedSet = nil
@@ -97,18 +121,95 @@ local function CopyOpts(opts)
     return copy
 end
 
+local function ResolveScanMode(opts)
+    if type(opts) == "table" then
+        if type(opts.scanMode) == "string" and opts.scanMode ~= "" then
+            local normalized = string.upper(opts.scanMode)
+            if normalized == "FAST" or normalized == "EXACT" or normalized == "BALANCED" then
+                return normalized
+            end
+        end
+        if opts.exactBuyoutsOnly == true then
+            return "EXACT"
+        end
+        if opts.fastScan == true then
+            return "FAST"
+        end
+    end
+    return "BALANCED"
+end
+
 local function Now()
+    if type(time) == "function" then
+        return tonumber(time()) or 0
+    end
     if type(GetTime) == "function" then
         return tonumber(GetTime()) or 0
+    end
+    if os and type(os.time) == "function" then
+        return tonumber(os.time()) or 0
     end
     return 0
 end
 
-local function SuffixCacheKey(itemID, itemSuffix)
-    return tostring(itemID) .. ":" .. tostring(itemSuffix)
+local function GetSuffixCacheTable()
+    local db = _G and _G.ForeverAuctionUpgradesDB
+    if type(db) == "table" then
+        if type(db.suffixCache) ~= "table" then
+            db.suffixCache = {}
+        end
+        return db.suffixCache
+    end
+    return fallbackSuffixCache
 end
 
-local function CacheSuffixLink(itemKey, itemLink)
+local function SuffixCacheKey(itemID, itemLevel, itemSuffix)
+    return string.format(
+        "%d:%d:%d",
+        tonumber(itemID) or 0,
+        tonumber(itemLevel) or 0,
+        tonumber(itemSuffix) or 0
+    )
+end
+
+local function SyncSuffixCacheCount(cache)
+    if suffixCacheRef ~= cache then
+        local count = 0
+        for _ in pairs(cache) do
+            count = count + 1
+        end
+        suffixCacheRef = cache
+        suffixCacheCount = count
+    end
+end
+
+local function PruneSuffixCache(cache)
+    local entries = {}
+    for k, v in pairs(cache) do
+        local ts = (type(v) == "table" and tonumber(v.t)) or 0
+        table.insert(entries, { key = k, t = ts })
+    end
+
+    if #entries <= MAX_SUFFIX_CACHE_ENTRIES then
+        suffixCacheCount = #entries
+        return
+    end
+
+    table.sort(entries, function(a, b)
+        if a.t ~= b.t then
+            return a.t < b.t
+        end
+        return a.key < b.key
+    end)
+
+    local removeCount = #entries - MAX_SUFFIX_CACHE_ENTRIES
+    for i = 1, removeCount do
+        cache[entries[i].key] = nil
+    end
+    suffixCacheCount = MAX_SUFFIX_CACHE_ENTRIES
+end
+
+local function CacheSuffixLink(itemKey, itemLink, fallbackLevel)
     if type(itemKey) ~= "table" or not itemKey.itemID then
         return
     end
@@ -119,26 +220,42 @@ local function CacheSuffixLink(itemKey, itemLink)
     if type(itemLink) ~= "string" or itemLink == "" then
         return
     end
-    suffixLinkCache[SuffixCacheKey(itemKey.itemID, suffix)] = {
-        itemLink = itemLink,
-        time = Now(),
+
+    local cache = GetSuffixCacheTable()
+    SyncSuffixCacheCount(cache)
+
+    local level = tonumber(itemKey.itemLevel) or tonumber(fallbackLevel) or 0
+    local key = SuffixCacheKey(itemKey.itemID, level, suffix)
+    local isNew = (cache[key] == nil)
+
+    cache[key] = {
+        link = itemLink,
+        t = Now(),
     }
+
+    if isNew then
+        suffixCacheCount = suffixCacheCount + 1
+        if suffixCacheCount > MAX_SUFFIX_CACHE_ENTRIES then
+            PruneSuffixCache(cache)
+        end
+    end
 end
 
-local function GetCachedSuffixLink(itemID, itemSuffix)
+local function GetCachedSuffixLink(itemID, itemLevel, itemSuffix)
     if not itemID or not itemSuffix or itemSuffix == 0 then
         return nil
     end
-    local key = SuffixCacheKey(itemID, itemSuffix)
-    local entry = suffixLinkCache[key]
-    if not entry then
-        return nil
+
+    local cache = GetSuffixCacheTable()
+    local level = tonumber(itemLevel) or 0
+    local entry = cache[SuffixCacheKey(itemID, level, itemSuffix)]
+    if not entry and level ~= 0 then
+        entry = cache[SuffixCacheKey(itemID, 0, itemSuffix)]
     end
-    local elapsed = Now() - (entry.time or 0)
-    if elapsed >= 0 and elapsed <= SUFFIX_CACHE_TTL_SECONDS then
-        return entry.itemLink
+
+    if type(entry) == "table" and type(entry.link) == "string" and entry.link ~= "" then
+        return entry.link
     end
-    suffixLinkCache[key] = nil
     return nil
 end
 
@@ -201,6 +318,9 @@ local function NotifyProgress(statusText, current, total)
 end
 
 local function NotifyPartial()
+    if state.rawListings then
+        lastScanStats.rawCount = #state.rawListings
+    end
     if type(state.onPartial) == "function" and state.rawListings and #state.rawListings > 0 then
         state.lastPartialCount = #state.rawListings
         state.detailCompletedSincePartial = 0
@@ -354,7 +474,10 @@ local function CollectCurrentItemSearchResults(eventItemKey)
                 and state.currentItemKey and state.currentItemKey.itemSuffix and state.currentItemKey.itemSuffix ~= 0 then
                 cacheKeySource = state.currentItemKey
             end
-            CacheSuffixLink(cacheKeySource, info.itemLink)
+            local fallbackLevel = (state.currentItemKey and state.currentItemKey.itemLevel)
+                or (eventItemKey and eventItemKey.itemLevel)
+                or 0
+            CacheSuffixLink(cacheKeySource, info.itemLink, fallbackLevel)
 
             local buyout = tonumber(info.buyoutAmount) or 0
             if buyout > 0 and (not enforceBudget or buyout <= maxBudgetCopper) then
@@ -393,6 +516,10 @@ FinishScan = function(aborted)
     local results = state.rawListings or {}
     local wasSingle = (state.mode == "SINGLE_DETAIL")
 
+    if not wasSingle then
+        lastScanStats.rawCount = #results
+    end
+
     if wasSingle and not aborted then
         SortListingsByBuyout(results)
     end
@@ -405,7 +532,10 @@ FinishScan = function(aborted)
 end
 
 local function TransitionToDetailOrFinish()
-    if state.detailQueue and #state.detailQueue > 0 then
+    local totalCandidates = state.detailQueue and #state.detailQueue or 0
+    lastScanStats.detailCandidates = totalCandidates
+
+    if totalCandidates > 0 then
         -- Sort Stage 2 candidates cheapest-first so best-value items inspect first
         table.sort(state.detailQueue, function(a, b)
             local aPrice = a.minPrice or 0
@@ -416,12 +546,21 @@ local function TransitionToDetailOrFinish()
             return (a.seq or 0) < (b.seq or 0)
         end)
 
-        local maxDetail = tonumber(state.opts and state.opts.maxDetailQueries) or DEFAULT_MAX_DETAIL_QUERIES
-        if maxDetail > 0 and #state.detailQueue > maxDetail then
-            for i = #state.detailQueue, maxDetail + 1, -1 do
+        local maxDetail = tonumber(state.opts and state.opts.maxDetailQueries)
+        if maxDetail == nil then
+            maxDetail = DEFAULT_MAX_DETAIL_QUERIES
+        end
+
+        if maxDetail > 0 and totalCandidates > maxDetail then
+            lastScanStats.skippedByCap = totalCandidates - maxDetail
+            for i = totalCandidates, maxDetail + 1, -1 do
                 state.detailQueue[i] = nil
             end
+        else
+            lastScanStats.skippedByCap = 0
         end
+
+        lastScanStats.detailQueued = #state.detailQueue
 
         state.mode = "DETAIL"
         state.detailIndex = 0
@@ -438,6 +577,8 @@ local function TransitionToDetailOrFinish()
 
         ProcessNextDetail()
     else
+        lastScanStats.detailQueued = 0
+        lastScanStats.skippedByCap = 0
         FinishScan(false)
     end
 end
@@ -581,9 +722,47 @@ ProcessNextDetail = function()
     state.detailPageCount = 0
     state.droppedRetries = 0
 
-    NotifyProgress("Inspecting details...", state.detailIndex, total)
+    local progressText = "Inspecting details..."
+    if lastScanStats.cacheHits > 0 then
+        progressText = string.format("Inspecting details (%d cached)...", lastScanStats.cacheHits)
+    end
+    NotifyProgress(progressText, state.detailIndex, total)
 
     ScheduleThrottledAction("SEND_DETAIL")
+end
+
+local function ShouldPruneByFLB(itemID)
+    if not itemID then
+        return false
+    end
+    if state.flbPruneCache and state.flbPruneCache[itemID] ~= nil then
+        return state.flbPruneCache[itemID]
+    end
+
+    local flb = nil
+    if NS.Char and NS.Char.GetFLB then
+        flb = NS.Char:GetFLB()
+    end
+    if not flb or type(flb.GetGain) ~= "function" then
+        return false
+    end
+
+    local opts = state.opts or {}
+    local specLine = tonumber(opts.specLine) or 1
+    local lookAhead = tonumber(opts.lookAheadLevels) or 0
+
+    local g, loading = flb.GetGain(itemID, specLine)
+    if g == nil and not loading and lookAhead > 0 then
+        g, loading = flb.GetGain(itemID, specLine, { later = true })
+    end
+
+    -- Only prune when FLB definitively returns nil (not loading): non-gear / unworn / excluded by setup.
+    -- Keep any numeric gain (including negative) or loading==true so random-suffix items are never dropped.
+    local prune = (g == nil and not loading) and true or false
+    if state.flbPruneCache then
+        state.flbPruneCache[itemID] = prune
+    end
+    return prune
 end
 
 local function QueueDetailItem(itemKey, minPrice)
@@ -613,8 +792,7 @@ local function ProcessBrowseBatch(batch)
 
     local opts = state.opts or {}
     local maxBudgetCopper = tonumber(opts.maxBudgetCopper) or 0
-    local exactOnly = opts.exactBuyoutsOnly == true
-    local fastScan = opts.fastScan == true
+    local scanMode = state.scanMode or "BALANCED"
     local slotFilter = opts.slotFilter
     local hasSlotFilter = type(slotFilter) == "string" and slotFilter ~= "" and slotFilter ~= "ALL"
     local minQuality = tonumber(opts.minQuality)
@@ -622,6 +800,7 @@ local function ProcessBrowseBatch(batch)
     for i = 1, #batch do
         local res = batch[i]
         state.browseTotalSeen = state.browseTotalSeen + 1
+        lastScanStats.browseTotalSeen = state.browseTotalSeen
 
         if type(res) == "table" and type(res.itemKey) == "table" and res.itemKey.itemID then
             local price = tonumber(res.minPrice) or 0
@@ -637,6 +816,7 @@ local function ProcessBrowseBatch(batch)
                     if type(equipLoc) == "string" and equipLoc ~= "" then
                         if not NS.Char:MatchesSlotFilter(equipLoc, slotFilter) then
                             skip = true
+                            lastScanStats.prunedBySlot = lastScanStats.prunedBySlot + 1
                         end
                     end
                 end
@@ -647,8 +827,10 @@ local function ProcessBrowseBatch(batch)
                     if type(keyInfo) == "table" then
                         if keyInfo.isEquipment == false then
                             skip = true
+                            lastScanStats.prunedByKeyInfo = lastScanStats.prunedByKeyInfo + 1
                         elseif minQuality and type(keyInfo.quality) == "number" and keyInfo.quality < minQuality then
                             skip = true
+                            lastScanStats.prunedByKeyInfo = lastScanStats.prunedByKeyInfo + 1
                         end
                     end
                 end
@@ -657,11 +839,16 @@ local function ProcessBrowseBatch(batch)
                     local suffix = res.itemKey.itemSuffix
                     local hasSuffix = suffix and suffix ~= 0
 
-                    if exactOnly then
-                        QueueDetailItem(res.itemKey, price)
+                    if scanMode == "EXACT" then
+                        if ShouldPruneByFLB(res.itemKey.itemID) then
+                            lastScanStats.prunedByFLB = lastScanStats.prunedByFLB + 1
+                        else
+                            QueueDetailItem(res.itemKey, price)
+                        end
                     elseif hasSuffix then
-                        local cachedLink = GetCachedSuffixLink(res.itemKey.itemID, suffix)
+                        local cachedLink = GetCachedSuffixLink(res.itemKey.itemID, res.itemKey.itemLevel, suffix)
                         if cachedLink then
+                            lastScanStats.cacheHits = lastScanStats.cacheHits + 1
                             table.insert(state.rawListings, {
                                 itemKey = res.itemKey,
                                 itemID = res.itemKey.itemID,
@@ -672,8 +859,12 @@ local function ProcessBrowseBatch(batch)
                                 quantity = res.totalQuantity or 1,
                                 isEstimate = true,
                             })
-                        elseif not fastScan then
-                            QueueDetailItem(res.itemKey, price)
+                        elseif scanMode ~= "FAST" then
+                            if ShouldPruneByFLB(res.itemKey.itemID) then
+                                lastScanStats.prunedByFLB = lastScanStats.prunedByFLB + 1
+                            else
+                                QueueDetailItem(res.itemKey, price)
+                            end
                         end
                     else
                         table.insert(state.rawListings, {
@@ -774,6 +965,8 @@ local function HandleItemSearchResults(eventItemKey)
     if state.mode == "SINGLE_DETAIL" then
         FinishScan(false)
     else
+        lastScanStats.detailInspected = lastScanStats.detailInspected + 1
+        lastScanStats.rawCount = state.rawListings and #state.rawListings or 0
         state.detailCompletedSincePartial = state.detailCompletedSincePartial + 1
         if state.detailCompletedSincePartial >= PARTIAL_EMIT_INTERVAL
             and state.rawListings
@@ -841,7 +1034,24 @@ end
 EnsureEventFrame()
 
 function Scanner:ClearCache()
-    suffixLinkCache = {}
+    fallbackSuffixCache = {}
+    local db = _G and _G.ForeverAuctionUpgradesDB
+    if type(db) == "table" then
+        db.suffixCache = {}
+    end
+    suffixCacheRef = nil
+    suffixCacheCount = 0
+end
+
+function Scanner:GetLastScanStats()
+    local copy = {}
+    for k, v in pairs(lastScanStats) do
+        copy[k] = v
+    end
+    if state.mode == "BROWSE" or state.mode == "DETAIL" then
+        copy.rawCount = state.rawListings and #state.rawListings or copy.rawCount
+    end
+    return copy
 end
 
 function Scanner:IsScanning()
@@ -871,9 +1081,13 @@ function Scanner:StartBrowseScan(opts, onProgress, onComplete, onPartial)
     end
 
     local scanOpts = CopyOpts(opts)
+    local scanMode = ResolveScanMode(scanOpts)
     local query = BuildBrowseQuery(scanOpts)
 
+    lastScanStats = NewScanStats(scanMode)
+
     state.mode = "BROWSE"
+    state.scanMode = scanMode
     state.opts = scanOpts
     state.onProgress = onProgress
     state.onComplete = onComplete
@@ -885,6 +1099,7 @@ function Scanner:StartBrowseScan(opts, onProgress, onComplete, onPartial)
     state.browseTotalSeen = 0
     state.browsePages = 0
     state.budgetCutoffReached = false
+    state.flbPruneCache = {}
 
     state.detailQueue = {}
     state.detailQueuedSet = {}
@@ -952,7 +1167,12 @@ function Scanner:StartWishListScan(opts, onProgress, onComplete, onPartial)
         FinishScan(true)
     end
 
+    lastScanStats = NewScanStats("WISHLIST")
+    lastScanStats.detailCandidates = #detailQueue
+    lastScanStats.detailQueued = #detailQueue
+
     state.mode = "DETAIL"
+    state.scanMode = "WISHLIST"
     state.opts = CopyOpts(opts)
     state.onProgress = onProgress
     state.onComplete = onComplete
@@ -964,6 +1184,7 @@ function Scanner:StartWishListScan(opts, onProgress, onComplete, onPartial)
     state.browseTotalSeen = 0
     state.browsePages = 0
     state.budgetCutoffReached = false
+    state.flbPruneCache = nil
 
     state.detailQueue = detailQueue
     state.detailQueuedSet = {}
@@ -1003,6 +1224,7 @@ function Scanner:FetchItemDetails(itemKey, onComplete)
     end
 
     state.mode = "SINGLE_DETAIL"
+    state.scanMode = "EXACT"
     state.opts = {}
     state.onProgress = nil
     state.onComplete = onComplete
@@ -1014,6 +1236,7 @@ function Scanner:FetchItemDetails(itemKey, onComplete)
     state.browseTotalSeen = 0
     state.browsePages = 0
     state.budgetCutoffReached = false
+    state.flbPruneCache = nil
 
     state.detailQueue = nil
     state.detailQueuedSet = nil

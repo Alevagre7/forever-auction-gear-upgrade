@@ -2,7 +2,7 @@
 ## Title: Forever Auction Upgrades
 ## Notes: Scans the Auction House for gear upgrades using Forever Leveling BiS.
 ## Author: Alevagre7
-## Version: 0.1.0
+## Version: 0.1.1
 ## IconTexture: Interface\AddOns\ForeverAuctionUpgrades\Media\Icon
 ## AddonCompartmentFunc: ForeverAuctionUpgrades_OnAddonCompartmentClick
 ## Category: Auctions
@@ -14,8 +14,14 @@
 ## SavedVariables: ForeverAuctionUpgradesDB
 ## SavedVariablesPerCharacter: ForeverAuctionUpgradesCharDB
 
+Libs\LibStub\LibStub.lua
+Libs\CallbackHandler-1.0\CallbackHandler-1.0.lua
+Libs\LibDataBroker-1.1\LibDataBroker-1.1.lua
+Libs\LibDBIcon-1.0\LibDBIcon-1.0.lua
+
 Core.lua
 Character.lua
 Evaluator.lua
 Scanner.lua
+Minimap.lua
 UI.lua

@@ -2,6 +2,21 @@
 
 All notable changes to **Forever Auction Upgrades** are documented in this file.
 
+## [v0.1.1] - 2026-12-18
+
+Bug fixes and major AH scanning accuracy/UX improvements for **World of Warcraft: Forever** (`16001`).
+
+### Added
+- **Docked Auction House Reopen Button (`UI.lua`):** Closing the panel (`X`) while the Auction House is open now reveals a compact **`Upgrades`** button docked to the right edge of `AuctionHouseFrame` (plus a one-time-per-session chat tip) so you can reopen the panel in one click.
+- **Minimap Button & EllesmereUI Support (`Minimap.lua`, `Libs/`):** Vendored standard open-source WoW libraries (`LibStub`, `CallbackHandler-1.0`, `LibDataBroker-1.1`, `LibDBIcon-1.0`) and registered a `LibDBIcon` launcher button (`ForeverAuctionUpgradesDB.minimap`) that integrates cleanly with **EllesmereUI** and other minimap button collectors. Left-click toggles the panel, Right-click starts a scan at the AH, and `/fau minimap` toggles the button.
+- **Unified Scan Mode & Depth Dropdowns (`Core.lua`, `Scanner.lua`, `UI.lua`):** Replaced the conflicting `Fast` and `Exact Buyouts` checkboxes with a single **Mode** selector (`Balanced` / `Fast` / `Exact`) and **Depth** selector (`All` / `200` / `80`), with automatic SavedVariables migration from `v0.1.0`.
+- **FLB Base-Item Pre-Pruning (`Scanner.lua`):** Checks `FLB.GetGain` on base items before queueing Stage 2 detail queries to skip non-gear/unwearable/excluded items immediately while keeping all wearable random-suffix items.
+- **Persistent Suffix-Link Cache & Telemetry (`Scanner.lua`, `Core.lua`):** Random-suffix item links now persist across `/reload` and logins in `ForeverAuctionUpgradesDB.suffixCache` (capped at 3,000 entries, clearable via `/fau clearcache`), with live cache/cap counts shown in the status bar and `/fau debug`.
+
+### Fixed
+- **Removed Hidden 80-Item Detail Cutoff (`Scanner.lua`):** Stage 2 detail inspection is now uncapped by default (`Depth: All`, safety ceiling `1000`), fixing missing upgrades when scanning broad searches or using `Exact` mode.
+- **Crisp Native WoW Dropdown Arrows (`UI.lua`):** Replaced literal `" v"` characters on all dropdown trigger buttons (`Spec`, `Slot`, `Quality`, `Look-Ahead`, `Mode`, `Depth`) with Blizzard's native down-arrow texture (`UI-ChatIcon-ScrollDown-Up`).
+
 ## [v0.1.0] - 2026-12-17
 
 Initial release for **World of Warcraft: Forever** (Patch `1.60.1`, `## Interface: 16001`).

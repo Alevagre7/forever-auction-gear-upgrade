@@ -24,18 +24,19 @@ Find the cheapest, best-value, or biggest leveling gear upgrades currently liste
 
 ## Features
 
-- **Side-Docked AH Companion Panel & Minimap Addon Compartment Toggle:** Docks cleanly beside Blizzard's `AuctionHouseFrame` (avoiding fragile native AH tab injection that conflicts with Auctionator or TSM). Opens automatically with the Auction House, can be toggled anytime from WoW's **Minimap Addon Compartment** icon or `/fau`, and is draggable when undocked.
+- **Side-Docked AH Companion Panel, Reopen Button & Minimap Icon:** Docks cleanly beside Blizzard's `AuctionHouseFrame` (avoiding fragile native AH tab injection that conflicts with Auctionator or TSM). Closing the panel (`X`) at the AH reveals a compact docked **`Upgrades`** reopen button right beside `AuctionHouseFrame`. Also registers a standard **`LibDataBroker-1.1` + `LibDBIcon-1.0` Minimap Button** (automatically grouped inside **EllesmereUI** and other minimap button collectors; Left-click toggles the panel, Right-click scans at the AH, `/fau minimap` toggles visibility) plus the WoW **Minimap Addon Compartment** icon and `/fau` command.
 - **High-Speed Two-Stage Throttled `C_AuctionHouse` Scanner:**
-  - **Server-Side Slot Filtering:** Selecting a specific slot passes exact `Enum.InventoryType` class/subclass/slot filters to `SendBrowseQuery`, letting single-slot scans finish in a single server page.
-  - **Stage 1 Budget Early-Stop:** Because browse queries are sorted by price ascending, Stage 1 stops paginating as soon as listings exceed your configured **Max Gold** budget.
-  - **Stage 2 Random Suffixes & Session Cache:** Automatically inspects Classic-style random-suffix items (`itemSuffix ~= 0`) via cheapest-first detail queries (capped at 1 page when deduplicating) and caches resolved suffix links in-session for 120 seconds so subsequent scans score them instantly with zero extra server requests.
-  - **`Fast` Scan Toggle:** Check **Fast** to skip uncached Stage 2 random-suffix queries for near-instant scans (previously cached suffixes and all non-suffix items still score normally).
+  - **Unified Scan Modes (`Mode`):** Choose cleanly between **Balanced** (fast browse estimates + Stage 2 for uncached random suffixes), **Fast** (browse + cached suffixes only, ~1–2s, zero Stage 2 queries), and **Exact** (full Stage 2 exact buyout & `auctionID` lookup for all surviving items).
+  - **Uncapped Scan Depth (`Depth`):** Defaults to **All** (no hidden 80-item cutoff; optional `200` / `80` caps available) with live cache & cap telemetry in the status bar and `/fau debug`.
+  - **Server-Side Slot Filtering & Stage 1 Budget Early-Stop:** Selecting a specific slot passes exact `Enum.InventoryType` class/subclass/slot filters to `SendBrowseQuery`, and Stage 1 stops paginating as soon as price-sorted listings exceed your **Max Gold** budget.
+  - **FLB Base-Item Pre-Pruning:** Calls `FLB.GetGain` on base item IDs before Stage 2 to skip non-gear or unwearable items immediately without ever dropping wearable random-suffix items.
+  - **Persistent Random-Suffix Cache:** Resolved Classic-style random-suffix links (`itemSuffix ~= 0`) are stored persistently in `ForeverAuctionUpgradesDB.suffixCache` across `/reload` and logins (up to 3,000 entries; clear anytime with `/fau clearcache`) so repeat scans score them instantly with zero extra server requests.
   - **Progressive Streaming Results:** Upgrades render immediately after Stage 1 completes and stream into the table live while Stage 2 inspects remaining suffixes.
   - **Wish List Scan:** Dedicated scan mode using `FLB.GetWishList()` (API v6+) to check only items on your Forever Leveling BiS wish list.
-- **Clickable Dropdown List Filters:**
+- **Clickable Dropdown List Filters (Native Arrow Controls):**
   - **2-Column Slot Dropdown List:** Pick any of the 18 equipment/weapon slots in one click from a compact 2-column popup list.
-  - **Spec Line, Quality & Look-Ahead Menus:** Switch between Main & Off-Spec lines (`FLB.GetSpecLines()`), Minimum Quality (Uncommon / Rare / Epic), and Look-Ahead (`+0 / +3 / +5 / +10` levels via `later = true`) from clean dropdown menus.
-- **Smart Filtering & Deduplication:** Filter by **Max Gold** budget, **Auto-Level** range, **Minimum Upgrade Gain**, weapon/armor toggles, **Exact Buyouts**, and per-item deduplication.
+  - **Spec Line, Quality, Look-Ahead, Mode & Depth Menus:** Switch between Main & Off-Spec lines (`FLB.GetSpecLines()`), Minimum Quality (Uncommon / Rare / Epic), Look-Ahead (`+0 / +3 / +5 / +10` levels via `later = true`), Scan Mode, and Depth from clean dropdown menus.
+- **Smart Filtering & Deduplication:** Filter by **Max Gold** budget, **Auto-Level** range, **Minimum Upgrade Gain**, weapon/armor toggles, and per-item deduplication.
 - **Three Ranking Modes:**
   - **Cheapest (`PRICE`):** Lowest buyout price first.
   - **Best Value (`VALUE`):** Lowest gold per upgrade point (`costPerGain` / *GR más barato*).
@@ -73,8 +74,10 @@ Both `/fau` and `/foreverah` are supported:
 | `/fau` or `/fau toggle` | Show or hide the Forever Auction Upgrades panel |
 | `/fau scan` | Start an Auction House upgrade scan (requires the AH to be open) |
 | `/fau wishlist` | Scan only items on your Forever Leveling BiS wish list (API v6+) |
+| `/fau minimap` | Show or hide the minimap launcher icon (`LibDBIcon-1.0`) |
+| `/fau clearcache` | Clear the persistent random-suffix link cache (`ForeverAuctionUpgradesDB.suffixCache`) |
 | `/fau reset` | Reset all filter and sort options back to defaults |
-| `/fau debug` | Print diagnostic info (addon version, FLB API version, spec, options) |
+| `/fau debug` | Print diagnostic info (addon version, FLB API version, spec, `scanMode`, `detailLimit`, and latest scan telemetry) |
 | `/fau help` | Display available slash commands in chat |
 
 ---
@@ -172,7 +175,7 @@ Packaging and publishing are automated via `.pkgmeta` and `.github/workflows/rel
 Because the addon source lives inside the `ForeverAuctionUpgrades/` subdirectory of this repository, `.pkgmeta` sets:
 - `package-as: ForeverAuctionUpgrades`
 - `move-folders:` mapping `ForeverAuctionUpgrades/ForeverAuctionUpgrades: ForeverAuctionUpgrades`
-- `ignore:` excluding `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `assets`, `scripts`, `tests`, `.github`, and `.gitignore` (while packaging `ForeverAuctionUpgrades/Media/*.tga` and copying `LICENSE` into the release zip)
+- `ignore:` excluding `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `assets`, `scripts`, `tests`, `.github`, and `.gitignore` (while packaging `ForeverAuctionUpgrades/Libs/`, `ForeverAuctionUpgrades/Media/*.tga`, `Minimap.lua`, and copying `LICENSE` into the release zip)
 
 This guarantees the published `.zip` archive extracts cleanly as `ForeverAuctionUpgrades/ForeverAuctionUpgrades.toc` at the zip root with no development files included.
 
@@ -209,6 +212,7 @@ GitHub Actions (`.github/workflows/release.yml`) will automatically:
   - `OnWishListChanged`
   - `UPGRADE_GAIN`
 - **Zero** stat weights, scoring formulas, item databases, or source code from Forever Leveling BiS are copied or bundled in this repository.
+- Standard open-source / public-domain World of Warcraft libraries (`LibStub`, `CallbackHandler-1.0`, `LibDataBroker-1.1`, `LibDBIcon-1.0`) are vendored from their official upstream repositories under `ForeverAuctionUpgrades/Libs/` solely to provide standard minimap button integration (including **EllesmereUI** compatibility).
 
 ---
 
@@ -233,6 +237,11 @@ GitHub Actions (`.github/workflows/release.yml`) will automatically:
 │   ├── install-local.sh            # Linux/macOS/WSL symlink helper
 │   └── install-local.ps1           # Windows directory junction helper
 ├── ForeverAuctionUpgrades/
+│   ├── Libs/                       # Vendored standard WoW minimap/broker libraries
+│   │   ├── LibStub/LibStub.lua
+│   │   ├── CallbackHandler-1.0/CallbackHandler-1.0.lua
+│   │   ├── LibDataBroker-1.1/LibDataBroker-1.1.lua
+│   │   └── LibDBIcon-1.0/LibDBIcon-1.0.lua
 │   ├── Media/
 │   │   ├── Icon.tga                # 128x128 uncompressed 32-bit RGBA in-game icon
 │   │   └── Emblem.tga              # 64x64 uncompressed 32-bit RGBA compact emblem
@@ -240,7 +249,8 @@ GitHub Actions (`.github/workflows/release.yml`) will automatically:
 │   ├── Core.lua                    # Options, SavedVariables, callbacks, Addon Compartment, /fau
 │   ├── Character.lua               # ForeverLevelingBiS_API bridge, server-side slot/class filters
 │   ├── Evaluator.lua               # Upgrade scoring, memoization, sorting, dedupe, vendor & WL badges
-│   ├── Scanner.lua                 # 2-stage throttled C_AuctionHouse scanner, suffix cache, streaming
-│   └── UI.lua                      # Side-docked AH panel, 2-col slot dropdown, confirmation-gated buy
+│   ├── Scanner.lua                 # 2-stage throttled scanner, FLB pre-prune, persistent suffix cache
+│   ├── Minimap.lua                 # LibDataBroker-1.1 + LibDBIcon-1.0 minimap icon (EllesmereUI)
+│   └── UI.lua                      # Side-docked AH panel, reopen button, dropdowns, safe buying
 └── tests/                          # Automated Lua 5.1 static, asset & behavioral test suite
 ```

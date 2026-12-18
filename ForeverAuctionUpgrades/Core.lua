@@ -18,7 +18,7 @@ local function readAddonVersion()
             return v
         end
     end
-    return "0.1.0"
+    return "0.1.1"
 end
 
 NS.VERSION = readAddonVersion()
@@ -34,6 +34,8 @@ NS.DEFAULTS = {
     minQuality = 2,
     includeWeapons = true,
     includeArmor = true,
+    scanMode = "BALANCED",
+    detailLimit = 0,
     exactBuyoutsOnly = false,
     fastScan = false,
     dedupeByItem = true,
@@ -68,6 +70,24 @@ local function ensureDB()
     if type(globalDB.options) ~= "table" then
         globalDB.options = {}
     end
+    if type(globalDB.minimap) ~= "table" then
+        globalDB.minimap = { hide = false }
+    elseif globalDB.minimap.hide == nil then
+        globalDB.minimap.hide = false
+    end
+    if type(globalDB.suffixCache) ~= "table" then
+        globalDB.suffixCache = {}
+    end
+
+    if globalDB.options.scanMode == nil then
+        if globalDB.options.exactBuyoutsOnly == true then
+            globalDB.options.scanMode = "EXACT"
+        elseif globalDB.options.fastScan == true then
+            globalDB.options.scanMode = "FAST"
+        else
+            globalDB.options.scanMode = "BALANCED"
+        end
+    end
 
     if type(ForeverAuctionUpgradesCharDB) ~= "table" then
         ForeverAuctionUpgradesCharDB = {}
@@ -99,6 +119,11 @@ function NS.Print(msg)
     elseif type(print) == "function" then
         print(text)
     end
+end
+
+function NS.GetMinimapDB()
+    local globalDB = ensureDB()
+    return globalDB.minimap
 end
 
 function NS.GetOption(key)
@@ -259,12 +284,14 @@ end
 
 local function printHelp()
     NS.Print("Commands (/fau or /foreverah):")
-    NS.Print("  /fau [toggle]  - Show or hide the upgrade finder panel")
-    NS.Print("  /fau scan      - Scan the Auction House for upgrades")
-    NS.Print("  /fau wishlist  - Scan the Auction House for FLB Wish List items")
-    NS.Print("  /fau reset     - Reset all filter options to defaults")
-    NS.Print("  /fau debug     - Print diagnostic information")
-    NS.Print("  /fau help      - Show this help message")
+    NS.Print("  /fau [toggle]   - Show or hide the upgrade finder panel")
+    NS.Print("  /fau scan       - Scan the Auction House for upgrades")
+    NS.Print("  /fau wishlist   - Scan the Auction House for FLB Wish List items")
+    NS.Print("  /fau minimap    - Toggle the minimap button")
+    NS.Print("  /fau clearcache - Clear the persistent suffix-link cache")
+    NS.Print("  /fau reset      - Reset all filter options to defaults")
+    NS.Print("  /fau debug      - Print diagnostic information")
+    NS.Print("  /fau help       - Show this help message")
 end
 
 local function printDebug()
@@ -288,7 +315,7 @@ local function printDebug()
     end
     local scanning = NS.Scanner and type(NS.Scanner.IsScanning) == "function" and NS.Scanner:IsScanning() or false
     NS.Print(string.format(
-        "Options: maxGold=%s, autoLevel=%s, lookAhead=%s, minGain=%s, slot=%s, sort=%s, specLine=%s, fastScan=%s, scanning=%s",
+        "Options: maxGold=%s, autoLevel=%s, lookAhead=%s, minGain=%s, slot=%s, sort=%s, specLine=%s, scanMode=%s, detailLimit=%s, scanning=%s",
         tostring(NS.GetOption("maxGold")),
         tostring(NS.GetOption("autoLevel")),
         tostring(NS.GetOption("lookAheadLevels")),
@@ -296,9 +323,29 @@ local function printDebug()
         tostring(NS.GetOption("slotFilter")),
         tostring(NS.GetOption("sortMode")),
         tostring(NS.GetOption("specLine")),
-        tostring(NS.GetOption("fastScan")),
+        tostring(NS.GetOption("scanMode")),
+        tostring(NS.GetOption("detailLimit")),
         tostring(scanning)
     ))
+    if NS.Scanner and type(NS.Scanner.GetLastScanStats) == "function" then
+        local s = NS.Scanner:GetLastScanStats()
+        if type(s) == "table" and s.scanMode then
+            NS.Print(string.format(
+                "LastScan [%s]: seen=%d, pruned(slot=%d,key=%d,flb=%d), cacheHits=%d, detail=%d/%d (cand=%d,skipped=%d), raw=%d",
+                tostring(s.scanMode),
+                tonumber(s.browseTotalSeen) or 0,
+                tonumber(s.prunedBySlot) or 0,
+                tonumber(s.prunedByKeyInfo) or 0,
+                tonumber(s.prunedByFLB) or 0,
+                tonumber(s.cacheHits) or 0,
+                tonumber(s.detailInspected) or 0,
+                tonumber(s.detailQueued) or 0,
+                tonumber(s.detailCandidates) or 0,
+                tonumber(s.skippedByCap) or 0,
+                tonumber(s.rawCount) or 0
+            ))
+        end
+    end
 end
 
 local function handleSlashCommand(msg)
@@ -329,6 +376,27 @@ local function handleSlashCommand(msg)
         else
             NS.Print("Wish List UI is not available.")
         end
+    elseif cmd == "minimap" then
+        if NS.Minimap and type(NS.Minimap.Toggle) == "function" then
+            NS.Minimap:Toggle()
+            if type(NS.Minimap.IsHidden) == "function" and NS.Minimap:IsHidden() then
+                NS.Print("Minimap button hidden. Type /fau minimap to show it again.")
+            else
+                NS.Print("Minimap button shown.")
+            end
+        else
+            NS.Print("Minimap module is not available.")
+        end
+    elseif cmd == "clearcache" then
+        if NS.Scanner and type(NS.Scanner.ClearCache) == "function" then
+            NS.Scanner:ClearCache()
+        else
+            local globalDB = ensureDB()
+            for k in pairs(globalDB.suffixCache) do
+                globalDB.suffixCache[k] = nil
+            end
+        end
+        NS.Print("Cleared suffix-link cache.")
     elseif cmd == "reset" then
         NS.ResetOptions()
         NS.Print("All options reset to defaults.")

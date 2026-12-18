@@ -27,11 +27,19 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ADDON_DIR = REPO_ROOT / "ForeverAuctionUpgrades"
 TOC_PATH = ADDON_DIR / "ForeverAuctionUpgrades.toc"
 
+EXPECTED_LIBS = [
+    r"Libs\LibStub\LibStub.lua",
+    r"Libs\CallbackHandler-1.0\CallbackHandler-1.0.lua",
+    r"Libs\LibDataBroker-1.1\LibDataBroker-1.1.lua",
+    r"Libs\LibDBIcon-1.0\LibDBIcon-1.0.lua",
+]
+
 EXPECTED_LUA_FILES = [
     "Core.lua",
     "Character.lua",
     "Evaluator.lua",
     "Scanner.lua",
+    "Minimap.lua",
     "UI.lua",
 ]
 
@@ -95,6 +103,8 @@ def check_toc() -> None:
         raise CheckFailure(f"Expected '## X-License: MIT', got {directives.get('X-License')!r}")
     if directives.get("X-Website") != "https://github.com/Alevagre7/forever-auction-gear-upgrade":
         raise CheckFailure(f"Unexpected X-Website directive: {directives.get('X-Website')!r}")
+    if directives.get("X-Curse-Project-ID") != "1882999":
+        raise CheckFailure(f"Expected '## X-Curse-Project-ID: 1882999', got {directives.get('X-Curse-Project-ID')!r}")
     if directives.get("IconTexture") != r"Interface\AddOns\ForeverAuctionUpgrades\Media\Icon":
         raise CheckFailure(f"Invalid or missing IconTexture directive: {directives.get('IconTexture')!r}")
     if directives.get("AddonCompartmentFunc") != "ForeverAuctionUpgrades_OnAddonCompartmentClick":
@@ -102,15 +112,34 @@ def check_toc() -> None:
             f"Invalid or missing AddonCompartmentFunc directive: {directives.get('AddonCompartmentFunc')!r}"
         )
 
-    if listed_files != EXPECTED_LUA_FILES:
-        raise CheckFailure(f"TOC file list mismatch: expected {EXPECTED_LUA_FILES}, got {listed_files}")
+    expected_toc_files = EXPECTED_LIBS + EXPECTED_LUA_FILES
+    if listed_files != expected_toc_files:
+        raise CheckFailure(f"TOC file list mismatch: expected {expected_toc_files}, got {listed_files}")
 
-    # Also verify no unlisted .lua files exist inside ADDON_DIR
+    # Also verify no unlisted top-level .lua files exist inside ADDON_DIR
     actual_lua = sorted(p.name for p in ADDON_DIR.glob("*.lua"))
     if sorted(EXPECTED_LUA_FILES) != actual_lua:
         raise CheckFailure(f"Unlisted or missing .lua files in {ADDON_DIR}: actual={actual_lua}")
 
-    print("[PASS] TOC check: Interface 16001, OptionalDeps, SavedVariables, IconTexture, AddonCompartmentFunc, exact 5-file load order")
+    print("[PASS] TOC check: Interface 16001, v0.1.1, CurseForge ID, OptionalDeps, SavedVariables, IconTexture, AddonCompartmentFunc, 4 Libs + 6 addon files in exact load order")
+
+
+def check_vendored_libs() -> None:
+    for rel in EXPECTED_LIBS:
+        fpath = ADDON_DIR / Path(rel.replace("\\", "/"))
+        if not fpath.is_file():
+            raise CheckFailure(f"Missing vendored library: {fpath}")
+        src = fpath.read_text(encoding="utf-8")
+        if len(src.strip()) < 200:
+            raise CheckFailure(f"Vendored library unexpectedly tiny/empty: {rel}")
+        low = src[:500].lower()
+        if "<html" in low or "<!doctype" in low:
+            raise CheckFailure(f"Vendored library looks like an HTML error page: {rel}")
+        try:
+            parse_lua51(src, str(fpath))
+        except LuaSyntaxError as exc:
+            raise CheckFailure(f"Vendored library Lua 5.1 syntax error in {rel}: {exc}") from exc
+        print(f"[PASS] Vendored lib Lua 5.1 check: ForeverAuctionUpgrades/{rel.replace(chr(92), '/')} ({len(src)} bytes)")
 
 
 def check_lua_syntax_and_globals() -> None:
@@ -160,15 +189,14 @@ def check_safety_invariants() -> None:
                 if not (popup_idx < pos < popup_end):
                     raise CheckFailure("PlaceBid found outside StaticPopupDialogs OnAccept handler in UI.lua!")
 
-    # 2. Never pass carried to FLB.GetGain
-    eval_src = (ADDON_DIR / "Evaluator.lua").read_text(encoding="utf-8")
-    if re.search(r"carried\s*=", eval_src):
-        # Ignore comments
-        code_only = re.sub(r"--[^\n]*", "", eval_src)
-        if re.search(r"carried\s*=", code_only):
-            raise CheckFailure("Evaluator.lua must never pass 'carried =' to FLB.GetGain!")
+    # 2. Never pass carried to FLB.GetGain (in Evaluator.lua or Scanner.lua)
+    for fname in ("Evaluator.lua", "Scanner.lua"):
+        src = (ADDON_DIR / fname).read_text(encoding="utf-8")
+        code_only = re.sub(r"--[^\n]*", "", src)
+        if re.search(r"\bcarried\s*=", code_only):
+            raise CheckFailure(f"{fname} must never pass 'carried =' to FLB.GetGain!")
 
-    print("[PASS] Safety invariants: PlaceBid strictly inside popup OnAccept; no carried= in Evaluator.lua")
+    print("[PASS] Safety invariants: PlaceBid strictly inside popup OnAccept; no carried= in Evaluator.lua or Scanner.lua")
 
 
 def check_packaging_and_scripts() -> None:
@@ -182,6 +210,8 @@ def check_packaging_and_scripts() -> None:
             raise CheckFailure(f".pkgmeta should ignore '{ignored}'")
     if "- Media" in pkgmeta or "ForeverAuctionUpgrades/Media" in pkgmeta:
         raise CheckFailure(".pkgmeta must NOT ignore ForeverAuctionUpgrades/Media/")
+    if "- Libs" in pkgmeta or "ForeverAuctionUpgrades/Libs" in pkgmeta or "Minimap.lua" in pkgmeta:
+        raise CheckFailure(".pkgmeta must NOT ignore Libs/ or Minimap.lua")
 
     for req_doc in ("LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "README.md"):
         if not (REPO_ROOT / req_doc).is_file():
@@ -274,6 +304,7 @@ def run_behavioral_tests() -> None:
 def main() -> int:
     try:
         check_toc()
+        check_vendored_libs()
         check_lua_syntax_and_globals()
         check_safety_invariants()
         check_packaging_and_scripts()
