@@ -24,6 +24,8 @@ SuffixCache.lua
 ItemIntel.lua
 Character.lua
 Evaluator.lua
+PurchaseFlow.lua
 Scanner.lua
+Session.lua
 Minimap.lua
 UI.lua

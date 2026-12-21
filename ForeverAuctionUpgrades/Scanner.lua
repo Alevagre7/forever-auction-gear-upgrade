@@ -237,23 +237,13 @@ local function ItemKeySignature(itemKey)
 end
 
 local function ItemKeysMatch(a, b)
+    if NS.PurchaseFlow and type(NS.PurchaseFlow.ItemKeysMatch) == "function" then
+        return NS.PurchaseFlow.ItemKeysMatch(a, b)
+    end
     if type(a) ~= "table" or type(b) ~= "table" then
         return false
     end
-    if a.itemID ~= b.itemID then
-        return false
-    end
-    local aSuffix = a.itemSuffix or 0
-    local bSuffix = b.itemSuffix or 0
-    if aSuffix ~= bSuffix then
-        return false
-    end
-    local aLevel = a.itemLevel or 0
-    local bLevel = b.itemLevel or 0
-    if aLevel ~= 0 and bLevel ~= 0 and aLevel ~= bLevel then
-        return false
-    end
-    return true
+    return a.itemID == b.itemID and (a.itemSuffix or 0) == (b.itemSuffix or 0)
 end
 
 local function MakeItemKey(itemID, itemLevel, itemSuffix)

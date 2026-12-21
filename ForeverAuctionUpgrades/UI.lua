@@ -7,7 +7,6 @@ local PANEL_WIDTH = 560
 local PANEL_HEIGHT = 540
 local ROW_HEIGHT = 24
 local ROW_WIDTH = 516
-local POPUP_BUY_KEY = "FOREVER_AUCTION_UPGRADES_CONFIRM_BUY"
 
 local LOOKAHEAD_STEPS = { 0, 3, 5, 10 }
 
@@ -179,18 +178,6 @@ local function FormatCostPerGain(cpg)
     return NS.Eval:FormatCostPerGain(cpg)
 end
 
-local function ItemKeysMatch(a, b)
-    if not a or not b then
-        return false
-    end
-    if a == b then
-        return true
-    end
-    return a.itemID == b.itemID
-        and (a.itemSuffix or 0) == (b.itemSuffix or 0)
-        and (a.itemLevel or 0) == (b.itemLevel or 0)
-end
-
 local function IsAuctionHouseOpen()
     if UI.isAuctionHouseOpen then
         return true
@@ -281,41 +268,6 @@ local function CreateDropdownButton(parent, width, height, text, onClick)
 end
 
 -- ============================================================================
--- StaticPopup Safe Purchase Confirmation
--- ============================================================================
-
-local function RegisterBuyPopup()
-    if not StaticPopupDialogs then
-        return
-    end
-    StaticPopupDialogs[POPUP_BUY_KEY] = {
-        text = "Buy %s for %s?",
-        button1 = ACCEPT or "Buy",
-        button2 = CANCEL or "Cancel",
-        timeout = 0,
-        whileDead = false,
-        hideOnEscape = true,
-        preferredIndex = 3,
-        OnAccept = function(self, data)
-            local info = data or (self and self.data)
-            if not info or not info.auctionID or not info.buyoutCopper then
-                return
-            end
-            if not IsAuctionHouseOpen() then
-                UI:SetStatus("Auction House is closed; purchase cancelled.")
-                return
-            end
-            if C_AuctionHouse and type(C_AuctionHouse.PlaceBid) == "function" then
-                C_AuctionHouse.PlaceBid(info.auctionID, info.buyoutCopper)
-                UI:SetStatus("Purchase submitted for " .. tostring(info.name or "item") .. ".")
-            else
-                UI:SetStatus("Auction House API unavailable.")
-            end
-        end,
-    }
-end
-
--- ============================================================================
 -- Internal State Initialization
 -- ============================================================================
 
@@ -394,6 +346,36 @@ function UI:SetStatus(text)
     if self.statusText then
         SafeCall(self.statusText, "SetText", self.statusMessage)
     end
+    if not self._syncingFromSession and NS.Session and type(NS.Session.SetStatus) == "function" then
+        self._syncingFromSession = true
+        NS.Session:SetStatus(self.statusMessage)
+        self._syncingFromSession = false
+    end
+end
+
+function UI:SyncFromSession(st, reason)
+    if self._syncingFromSession or type(st) ~= "table" then
+        return
+    end
+    self._syncingFromSession = true
+    self.rawListings = st.rawListings or {}
+    self.results = st.results or {}
+    self.selectedRow = st.selectedRow
+    self.anyLoading = st.anyLoading and true or false
+    self.lastStats = st.evalStats
+    self.statusMessage = st.statusMessage or ""
+    if self.statusText then
+        SafeCall(self.statusText, "SetText", self.statusMessage)
+    end
+    if reason == "refresh" or reason == "complete" or reason == "cancelled" or reason == "purchased" then
+        self:UpdateHeaderAndBanner()
+        self:RenderResults()
+        self:UpdateActionButtons()
+        self:UpdateFooter()
+    elseif reason == "progress" or reason == "scanning" or reason == "error" or reason == "status" then
+        self:UpdateActionButtons()
+    end
+    self._syncingFromSession = false
 end
 
 function UI:GetFLBAndProfile()
@@ -1202,34 +1184,14 @@ function UI:StartScan()
         self:SetStatus(msg)
         return false, msg
     end
-    if not (NS.Scanner and NS.Scanner.StartBrowseScan) then
-        self:SetStatus("Scanner module not loaded.")
-        return false, "Scanner unavailable"
+    if not (NS.Session and NS.Session.StartBrowseScan) then
+        self:SetStatus("Session module not loaded.")
+        return false, "Session unavailable"
     end
 
     self:CloseDropdownMenu()
-    self.scanSessionId = self.scanSessionId + 1
-    self.hasDeliveredFirstPartial = false
-    self.pendingPartialRefresh = false
-    self.lastScanProgressText = nil
-
     local opts = self:BuildScanOptions()
-    self:SetStatus("Starting Auction House scan...")
-    local started, errMsg = NS.Scanner:StartBrowseScan(
-        opts,
-        function(statusText, current, total)
-            UI:OnScanProgress(statusText, current, total)
-        end,
-        function(rawListings, aborted)
-            UI:OnScanComplete(rawListings, aborted)
-        end,
-        function(partialListings)
-            UI:OnScanPartial(partialListings)
-        end
-    )
-    if not started then
-        self:SetStatus(errMsg or "Unable to start scan.")
-    end
+    local started, errMsg = NS.Session:StartBrowseScan(opts)
     self:UpdateActionButtons()
     return started, errMsg
 end
@@ -1248,34 +1210,14 @@ function UI:StartWishListScan()
         self:SetStatus(msg)
         return false, msg
     end
-    if not (NS.Scanner and NS.Scanner.StartWishListScan) then
-        self:SetStatus("Scanner module not loaded.")
-        return false, "Scanner unavailable"
+    if not (NS.Session and NS.Session.StartWishListScan) then
+        self:SetStatus("Session module not loaded.")
+        return false, "Session unavailable"
     end
 
     self:CloseDropdownMenu()
-    self.scanSessionId = self.scanSessionId + 1
-    self.hasDeliveredFirstPartial = false
-    self.pendingPartialRefresh = false
-    self.lastScanProgressText = nil
-
     local opts = self:BuildScanOptions()
-    self:SetStatus("Scanning Wish List items...")
-    local started, errMsg = NS.Scanner:StartWishListScan(
-        opts,
-        function(statusText, current, total)
-            UI:OnScanProgress(statusText, current, total)
-        end,
-        function(rawListings, aborted)
-            UI:OnScanComplete(rawListings, aborted)
-        end,
-        function(partialListings)
-            UI:OnScanPartial(partialListings)
-        end
-    )
-    if not started then
-        self:SetStatus(errMsg or "Unable to start Wish List scan.")
-    end
+    local started, errMsg = NS.Session:StartWishListScan(opts)
     self:UpdateActionButtons()
     return started, errMsg
 end
@@ -1287,75 +1229,16 @@ function UI:RefreshResults()
 
     self:UpdateHeaderAndBanner()
 
-    local flb = select(1, self:GetFLBAndProfile())
-    if not flb or not (NS.Eval and NS.Eval.EvaluateListings) then
-        self.results = {}
-        self.anyLoading = false
-        self.lastStats = { totalRaw = #(self.rawListings or {}), evaluated = 0, upgradesFound = 0, pendingLoad = 0 }
-        self:RenderResults()
-        self:UpdateActionButtons()
+    if NS.Session and type(NS.Session.RefreshResults) == "function" then
+        if self.rawListings ~= NS.Session:GetRawListings() and type(NS.Session.SetRawListings) == "function" then
+            NS.Session:SetRawListings(self.rawListings or {})
+        end
+        local opts = self:BuildEvalOptions()
+        NS.Session:RefreshResults(opts)
         return
     end
 
-    local prevSelectedKey = self.selectedRow and self.selectedRow.itemKey or nil
-    local prevSelectedAuctionID = self.selectedRow and self.selectedRow.auctionID or nil
-
-    local opts = self:BuildEvalOptions()
-    local results, anyLoading, stats = NS.Eval:EvaluateListings(self.rawListings or {}, opts)
-    self.results = results or {}
-    self.anyLoading = anyLoading and true or false
-    self.lastStats = stats or {
-        totalRaw = #(self.rawListings or {}),
-        evaluated = #(self.rawListings or {}),
-        upgradesFound = #self.results,
-        pendingLoad = 0,
-    }
-
-    -- Preserve row selection across re-evaluations if still present
-    local restored = nil
-    if prevSelectedAuctionID or prevSelectedKey then
-        for _, row in ipairs(self.results) do
-            if prevSelectedAuctionID and row.auctionID == prevSelectedAuctionID then
-                restored = row
-                break
-            elseif (not prevSelectedAuctionID) and prevSelectedKey and ItemKeysMatch(row.itemKey, prevSelectedKey) then
-                restored = row
-                break
-            end
-        end
-    end
-    self.selectedRow = restored
-
     self:RenderResults()
-
-    local scanning = (NS.Scanner and NS.Scanner.IsScanning and NS.Scanner:IsScanning()) and true or false
-    if not scanning then
-        if not IsAuctionHouseOpen() and #(self.rawListings or {}) == 0 then
-            self:SetStatus("Open the Auction House to scan")
-        else
-            local upgradesCount = self.lastStats.upgradesFound or #self.results
-            local totalRaw = self.lastStats.totalRaw or #(self.rawListings or {})
-            local status = string.format("%d upgrades found from %d listings", upgradesCount, totalRaw)
-            if NS.Scanner and type(NS.Scanner.GetLastScanStats) == "function" then
-                local scanStats = NS.Scanner:GetLastScanStats()
-                if type(scanStats) == "table" then
-                    if (scanStats.cacheHits or 0) > 0 then
-                        status = status .. string.format(" (%d cached)", scanStats.cacheHits)
-                    end
-                    if (scanStats.skippedByCap or 0) > 0 then
-                        local queued = scanStats.detailQueued or 0
-                        local totalCand = scanStats.detailCandidates or (queued + scanStats.skippedByCap)
-                        status = status .. string.format(" (capped %d/%d)", queued, totalCand)
-                    end
-                end
-            end
-            if self.lastStats.pendingLoad and self.lastStats.pendingLoad > 0 then
-                status = status .. string.format(" (loading %d items...)", self.lastStats.pendingLoad)
-            end
-            self:SetStatus(status)
-        end
-    end
-
     self:UpdateFooter()
 end
 
@@ -1425,15 +1308,7 @@ function UI:ResolveEstimatedRow(row)
     if not row or not row.itemKey then
         return
     end
-    if not IsAuctionHouseOpen() then
-        self:SetStatus("Open the Auction House to inspect item details.")
-        return
-    end
-    if NS.Scanner and NS.Scanner.IsScanning and NS.Scanner:IsScanning() then
-        self:SetStatus("Wait for the current scan to finish.")
-        return
-    end
-    if not (NS.Scanner and NS.Scanner.FetchItemDetails) then
+    if not (NS.PurchaseFlow and type(NS.PurchaseFlow.ResolveRow) == "function") then
         return
     end
 
@@ -1441,58 +1316,25 @@ function UI:ResolveEstimatedRow(row)
     self:SetStatus("Fetching exact buyout for " .. tostring(row.name or "item") .. "...")
     self:UpdateFooter()
 
-    local targetKey = row.itemKey
-    local started, errMsg = NS.Scanner:FetchItemDetails(targetKey, function(details, aborted)
-        UI.fetchingDetails = false
-        if aborted then
-            UI:SetStatus("Item detail fetch cancelled.")
-            UI:UpdateFooter()
-            return
-        end
-
-        local best = nil
-        if type(details) == "table" then
-            for _, listing in ipairs(details) do
-                if listing and listing.buyoutCopper and listing.buyoutCopper > 0 and listing.auctionID then
-                    if (not best) or listing.buyoutCopper < best.buyoutCopper then
-                        best = listing
-                    end
+    local evalOpts = self:BuildEvalOptions()
+    local started, errMsg = NS.PurchaseFlow:ResolveRow(row, {
+        isAuctionHouseOpen = IsAuctionHouseOpen(),
+        maxBudgetCopper = evalOpts and evalOpts.maxBudgetCopper or 0,
+        onResult = function(outcome)
+            UI.fetchingDetails = false
+            if (outcome.status == "exact" or outcome.status == "over_budget") and outcome.row then
+                if NS.Session and type(NS.Session.ReplaceExactListing) == "function" then
+                    NS.Session:ReplaceExactListing(row, outcome.row, {
+                        dedupeByItem = GetOption("dedupeByItem") ~= false,
+                    })
                 end
+                UI:SetStatus(outcome.message or ("Exact buyout: " .. tostring(row.name or "Item")))
+            else
+                UI:SetStatus(outcome.message or ("No active buyout listings found for " .. tostring(row.name or "item") .. "."))
+                UI:UpdateFooter()
             end
-        end
-
-        if best then
-            local replaced = false
-            local updatedRaw = {}
-            for _, raw in ipairs(UI.rawListings or {}) do
-                if raw and ItemKeysMatch(raw.itemKey, targetKey) then
-                    if not replaced then
-                        table.insert(updatedRaw, best)
-                        replaced = true
-                    end
-                else
-                    table.insert(updatedRaw, raw)
-                end
-            end
-            if not replaced then
-                table.insert(updatedRaw, best)
-            end
-            UI.rawListings = updatedRaw
-            UI.selectedRow = {
-                itemKey = best.itemKey or targetKey,
-                auctionID = best.auctionID,
-            }
-            UI:RefreshResults()
-            UI:SetStatus(string.format(
-                "Exact buyout: %s (%s)",
-                tostring((UI.selectedRow and UI.selectedRow.name) or row.name or "Item"),
-                FormatCopper(best.buyoutCopper)
-            ))
-        else
-            UI:SetStatus("No active buyout listings found for " .. tostring(row.name or "item") .. ".")
-            UI:UpdateFooter()
-        end
-    end)
+        end,
+    })
 
     if not started then
         self.fetchingDetails = false
@@ -1503,6 +1345,11 @@ end
 
 function UI:SelectRow(row)
     self.selectedRow = row
+    if NS.Session and type(NS.Session.SetSelectedRow) == "function" then
+        self._syncingFromSession = true
+        NS.Session:SetSelectedRow(row)
+        self._syncingFromSession = false
+    end
     self:UpdateRowHighlights()
     self:UpdateFooter()
 
@@ -1510,62 +1357,43 @@ function UI:SelectRow(row)
         return
     end
 
-    local scanning = (NS.Scanner and NS.Scanner.IsScanning and NS.Scanner:IsScanning()) and true or false
+    local scanning = (NS.Session and NS.Session.IsScanning and NS.Session:IsScanning()) and true or false
     if IsAuctionHouseOpen() and not scanning then
         if row.isEstimate or not row.auctionID then
             self:ResolveEstimatedRow(row)
-        elseif C_AuctionHouse and type(C_AuctionHouse.SendSearchQuery) == "function" then
-            local ready = true
-            if type(C_AuctionHouse.IsThrottledMessageSystemReady) == "function" then
-                ready = C_AuctionHouse.IsThrottledMessageSystemReady()
-            end
-            if ready then
-                C_AuctionHouse.SendSearchQuery(row.itemKey, {}, false)
-            end
+        elseif NS.PurchaseFlow and type(NS.PurchaseFlow.FocusInAuctionHouse) == "function" then
+            NS.PurchaseFlow:FocusInAuctionHouse(row)
         end
     end
 end
 
 function UI:RequestBuy(row)
     local target = row or self.selectedRow
-    if not target then
+    if not (NS.PurchaseFlow and type(NS.PurchaseFlow.RequestBuy) == "function") then
+        self:SetStatus("Purchase module unavailable.")
         return false
     end
-    if not IsAuctionHouseOpen() then
-        self:SetStatus("Open the Auction House to buy items.")
-        return false
-    end
-    if NS.Scanner and NS.Scanner.IsScanning and NS.Scanner:IsScanning() then
-        self:SetStatus("Wait for scanning to finish before buying.")
-        return false
-    end
-    if target.isEstimate or not target.auctionID then
-        self:ResolveEstimatedRow(target)
-        return false
-    end
-    if not target.buyoutCopper or target.buyoutCopper <= 0 then
-        self:SetStatus("This listing has no valid buyout price.")
-        return false
-    end
-
-    local displayName = target.itemLink or ColorizeQuality(target.name or ("Item #" .. tostring(target.itemID or "?")), target.quality)
-    local priceText = FormatCopper(target.buyoutCopper)
-    local buyData = {
-        auctionID = target.auctionID,
-        buyoutCopper = target.buyoutCopper,
-        itemID = target.itemID,
-        name = target.name,
-    }
-
-    if StaticPopupDialogs and not StaticPopupDialogs[POPUP_BUY_KEY] then
-        RegisterBuyPopup()
-    end
-    if type(StaticPopup_Show) == "function" then
-        StaticPopup_Show(POPUP_BUY_KEY, displayName, priceText, buyData)
-        return true
-    end
-    self:SetStatus("Confirmation dialog unavailable.")
-    return false
+    local displayName = target and (target.itemLink or ColorizeQuality(target.name or ("Item #" .. tostring(target.itemID or "?")), target.quality)) or nil
+    local priceText = (target and target.buyoutCopper) and FormatCopper(target.buyoutCopper) or nil
+    local shown = NS.PurchaseFlow:RequestBuy(target, {
+        isAuctionHouseOpen = IsAuctionHouseOpen(),
+        displayName = displayName,
+        priceText = priceText,
+        onNeedResolve = function(r)
+            UI:ResolveEstimatedRow(r)
+        end,
+        onPurchased = function(auctionID)
+            if NS.Session and type(NS.Session.RemovePurchasedAuction) == "function" then
+                NS.Session:RemovePurchasedAuction(auctionID)
+            end
+        end,
+        onError = function(msg)
+            if msg and msg ~= "" then
+                UI:SetStatus(msg)
+            end
+        end,
+    })
+    return shown and true or false
 end
 
 function UI:AcquireRow(index)
@@ -2052,7 +1880,9 @@ function UI:BuildFrame()
     SafeCall(self.wishListButton, "SetPoint", "LEFT", self.scanButton, "RIGHT", 4, 0)
 
     self.cancelButton = CreateSmallButton(actionBar, 58, 22, "Cancel", function()
-        if NS.Scanner and NS.Scanner.Cancel then
+        if NS.Session and type(NS.Session.CancelScan) == "function" then
+            NS.Session:CancelScan()
+        elseif NS.Scanner and NS.Scanner.Cancel then
             NS.Scanner:Cancel()
         end
     end)
@@ -2278,12 +2108,22 @@ function UI:RegisterEventsAndCallbacks()
     if NS.RegisterCallback then
         NS.RegisterCallback("FLB_CHANGED", function()
             UI:SyncControlsFromOptions()
-            if UI.rawListings and #UI.rawListings > 0 then
+            if NS.Session and type(NS.Session.HandleFLBChanged) == "function" then
+                if UI.rawListings ~= NS.Session:GetRawListings() then
+                    NS.Session:SetRawListings(UI.rawListings or {})
+                end
+                NS.Session:HandleFLBChanged()
+            elseif UI.rawListings and #UI.rawListings > 0 then
                 UI:RefreshResults()
             end
         end)
         NS.RegisterCallback("WISHLIST_CHANGED", function()
-            if UI.rawListings and #UI.rawListings > 0 then
+            if NS.Session and type(NS.Session.HandleWishListChanged) == "function" then
+                if UI.rawListings ~= NS.Session:GetRawListings() then
+                    NS.Session:SetRawListings(UI.rawListings or {})
+                end
+                NS.Session:HandleWishListChanged()
+            elseif UI.rawListings and #UI.rawListings > 0 then
                 UI:RefreshResults()
             end
         end)
@@ -2306,7 +2146,14 @@ function UI:Init()
     end
     self.initialized = true
 
-    RegisterBuyPopup()
+    if NS.PurchaseFlow and type(NS.PurchaseFlow.RegisterPopup) == "function" then
+        NS.PurchaseFlow:RegisterPopup()
+    end
+    if NS.Session and type(NS.Session.Subscribe) == "function" then
+        NS.Session:Subscribe(function(st, reason)
+            UI:SyncFromSession(st, reason)
+        end)
+    end
     self:BuildFrame()
     self:RegisterEventsAndCallbacks()
     self:UpdateDocking()

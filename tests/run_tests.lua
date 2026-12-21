@@ -718,7 +718,9 @@ local TOC_FILES = {
     "ForeverAuctionUpgrades/ItemIntel.lua",
     "ForeverAuctionUpgrades/Character.lua",
     "ForeverAuctionUpgrades/Evaluator.lua",
+    "ForeverAuctionUpgrades/PurchaseFlow.lua",
     "ForeverAuctionUpgrades/Scanner.lua",
+    "ForeverAuctionUpgrades/Session.lua",
     "ForeverAuctionUpgrades/Minimap.lua",
     "ForeverAuctionUpgrades/UI.lua",
 }
@@ -2991,6 +2993,263 @@ test("L8: Evaluator:ComputeUpgradeBasket greedy solver (single slot, dual rings/
     assertFalse(pickedIDs[5], "Single HEAD slot must pick only one helm")
     assertFalse(pickedIDs[8], "Dual FINGER slot must cap at 2 rings")
     assertFalse(pickedIDs[9], "Over-budget boots must be skipped")
+end)
+
+-- M. Milestone 4: PurchaseFlow (C3) & Session (C6) deep modules & UI integration
+test("M1: PurchaseFlow.ItemKeysMatch canonical matching, FocusInAuctionHouse sort, and double-buy guard", function()
+    resetEnvironment()
+    local NS = loadAddon()
+    local pf = NS.PurchaseFlow
+
+    -- Canonical ItemKeysMatch works with both dot and colon syntax
+    assertTrue(pf.ItemKeysMatch({ itemID = 1002, itemSuffix = 123, itemLevel = 44 }, { itemID = 1002, itemSuffix = 123, itemLevel = 44 }))
+    assertTrue(pf:ItemKeysMatch({ itemID = 1002, itemSuffix = 123, itemLevel = 0 }, { itemID = 1002, itemSuffix = 123, itemLevel = 44 }), "Zero itemLevel acts as wildcard")
+    assertFalse(pf.ItemKeysMatch({ itemID = 1002, itemSuffix = 123, itemLevel = 40 }, { itemID = 1002, itemSuffix = 123, itemLevel = 44 }), "Mismatched positive itemLevels must NOT match")
+    assertFalse(pf.ItemKeysMatch({ itemID = 1002, itemSuffix = 123 }, { itemID = 1002, itemSuffix = 124 }))
+
+    -- FocusInAuctionHouse passes explicit ascending Buyout sort (not empty {})
+    Mock.searchQueries = {}
+    local ok = pf:FocusInAuctionHouse({ itemKey = { itemID = 1001, itemSuffix = 0 } })
+    assertTrue(ok)
+    assertEq(#Mock.searchQueries, 1)
+    assertTrue(#Mock.searchQueries[1].sorts >= 1, "FocusInAuctionHouse must send explicit ascending sort")
+    assertEq(Mock.searchQueries[1].sorts[1].sortOrder, Enum.AuctionHouseSortOrder.Buyout)
+    assertFalse(Mock.searchQueries[1].sorts[1].reverseSort)
+
+    -- Double-buy guard helpers
+    pf:ResetPurchased()
+    assertFalse(pf:IsPurchased(500))
+    assertTrue(pf:MarkPurchased(500))
+    assertTrue(pf:IsPurchased(500))
+    pf:ResetPurchased()
+    assertFalse(pf:IsPurchased(500))
+end)
+
+test("M2: PurchaseFlow:ResolveRow structured outcomes (exact, over_budget, missing) and alternate listings", function()
+    resetEnvironment()
+    local NS = loadAddon()
+    local pf = NS.PurchaseFlow
+    pf:ResetPurchased()
+    AuctionHouseFrame:Show()
+
+    local estRow = { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, itemID = 1001, name = "Savage Iron Helm", isEstimate = true }
+
+    -- 1) Exact with multiple listings
+    Mock.itemSearchResults[1001] = {
+        { itemKey = estRow.itemKey, itemLink = Mock.items[1001].link, buyoutAmount = 30000, auctionID = 101, quantity = 1 },
+        { itemKey = estRow.itemKey, itemLink = Mock.items[1001].link, buyoutAmount = 20000, auctionID = 102, quantity = 1 },
+    }
+    local outExact
+    assertTrue(pf:ResolveRow(estRow, { maxBudgetCopper = 50000, onResult = function(o) outExact = o end }))
+    fireEvent("ITEM_SEARCH_RESULTS_UPDATED", estRow.itemKey)
+    assertEq(outExact.status, "exact")
+    assertEq(outExact.buyoutCopper, 20000)
+    assertEq(outExact.row.auctionID, 102)
+    assertEq(#outExact.listings, 2, "ResolveRow must preserve alternate listings")
+
+    -- 2) Over budget (fixes lying status bug!)
+    local outOver
+    assertTrue(pf:ResolveRow(estRow, { maxBudgetCopper = 15000, onResult = function(o) outOver = o end }))
+    fireEvent("ITEM_SEARCH_RESULTS_UPDATED", estRow.itemKey)
+    assertEq(outOver.status, "over_budget")
+    assertEq(outOver.buyoutCopper, 20000)
+    assertContains(outOver.message, "over your budget")
+
+    -- 3) Missing (all listings already purchased or absent)
+    pf:MarkPurchased(101)
+    pf:MarkPurchased(102)
+    local outMissing
+    assertTrue(pf:ResolveRow(estRow, { maxBudgetCopper = 50000, onResult = function(o) outMissing = o end }))
+    fireEvent("ITEM_SEARCH_RESULTS_UPDATED", estRow.itemKey)
+    assertEq(outMissing.status, "missing")
+    pf:ResetPurchased()
+end)
+
+test("M3: PurchaseFlow:RequestBuy confirmation-gated flow with injected adapter & double-buy prevention", function()
+    resetEnvironment()
+    local NS = loadAddon()
+    local pf = NS.PurchaseFlow
+    pf:ResetPurchased()
+
+    local bids = {}
+    local popups = {}
+    local dialogs = {}
+    local purchasedLog = {}
+    local errorsLog = {}
+    local ahOpen = true
+
+    pf:SetAdapter({
+        C_AuctionHouse = {
+            PlaceBid = function(id, amt) table.insert(bids, { id = id, amt = amt }) end,
+        },
+        StaticPopupDialogs = dialogs,
+        StaticPopup_Show = function(which, t1, t2, data)
+            table.insert(popups, { which = which, data = data })
+        end,
+        isAuctionHouseOpen = function() return ahOpen end,
+    })
+
+    local row = { itemKey = { itemID = 1001, itemSuffix = 0 }, itemID = 1001, name = "Helm", auctionID = 777, buyoutCopper = 25000, isEstimate = false }
+
+    -- RequestBuy shows confirmation popup, NEVER calls PlaceBid
+    local ok = pf:RequestBuy(row, {
+        onPurchased = function(id) table.insert(purchasedLog, id) end,
+        onError = function(msg) table.insert(errorsLog, msg) end,
+    })
+    assertTrue(ok)
+    assertEq(#popups, 1)
+    assertEq(#bids, 0, "RequestBuy must never call PlaceBid")
+
+    -- Clicking Accept inside OnAccept executes PlaceBid once and marks purchased
+    local popupDef = dialogs[pf.POPUP_KEY]
+    popupDef.OnAccept({}, popups[1].data)
+    assertEq(#bids, 1)
+    assertEq(bids[1].id, 777)
+    assertEq(bids[1].amt, 25000)
+    assertEq(purchasedLog[1], 777)
+    assertTrue(pf:IsPurchased(777))
+
+    -- Re-requesting buy on same auctionID is blocked
+    local okDup, errDup = pf:RequestBuy(row, {})
+    assertFalse(okDup)
+    assertContains(errDup, "already purchased")
+
+    -- Even calling OnAccept again is blocked by double-buy guard
+    popupDef.OnAccept({}, popups[1].data)
+    assertEq(#bids, 1)
+
+    pf:ResetAdapter()
+    pf:ResetPurchased()
+end)
+
+test("M4: Session stale-filter hints, RemovePurchasedAuction, ReplaceExactListing(dedupe=false), and HandleFLBChanged", function()
+    resetEnvironment()
+    local NS = loadAddon()
+    local ses = NS.Session
+    ses:Reset()
+
+    -- Stale-filter drift detection
+    ses:CaptureScanFilters({ slotFilter = "HEAD", minQuality = 3, lookAheadLevels = 0, minLevel = 30, maxLevel = 40, maxBudgetCopper = 50000, specLine = 1, scanMode = "BALANCED" })
+    assertEq(ses:GetStaleFilterHint({ slotFilter = "HEAD", minQuality = 3, lookAheadLevels = 0, minLevel = 30, maxLevel = 40, maxBudgetCopper = 50000, specLine = 1, scanMode = "BALANCED" }), nil)
+    local hint = ses:GetStaleFilterHint({ slotFilter = "ALL", minQuality = 2, lookAheadLevels = 0, minLevel = 30, maxLevel = 40, maxBudgetCopper = 50000, specLine = 1, scanMode = "BALANCED" })
+    assertTrue(hint ~= nil and #hint > 0, "Widening slotFilter and lowering minQuality must produce stale-filter hint")
+
+    -- ReplaceExactListing with dedupeByItem=false preserves alternate listings
+    local estA = { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 20000, auctionID = nil, isEstimate = true }
+    local otherB = { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 30000, auctionID = 802, isEstimate = false }
+    ses:SetRawListings({ estA, otherB })
+    local resolvedA = { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 19000, auctionID = 801, isEstimate = false }
+    ses:ReplaceExactListing(estA, resolvedA, { dedupeByItem = false })
+    assertEq(#ses:GetRawListings(), 2, "dedupeByItem=false must preserve alternate listing 802")
+
+    -- RemovePurchasedAuction removes only matching auctionID
+    ses:RemovePurchasedAuction(801)
+    assertEq(#ses:GetRawListings(), 1)
+    assertEq(ses:GetRawListings()[1].auctionID, 802)
+
+    -- HandleFLBChanged invalidates caches and re-evaluates without rescanning
+    local beforeBrowse = #Mock.browseQueries
+    Mock.flbGains[1001].gain = 9.0
+    ses:HandleFLBChanged()
+    assertEq(#Mock.browseQueries, beforeBrowse)
+    assertEq(ses:GetResults()[1].gain, 9.0)
+end)
+
+test("M5: Session:StartBrowseScan opportunistic replicate reuse, fallback, snapshot recording, and deduped alerts", function()
+    resetEnvironment()
+    local NS = loadAddon()
+    local ses = NS.Session
+    ses:Reset()
+
+    local sounds = 0
+    local chats = {}
+    ses:SetAdapter({
+        PlaySound = function() sounds = sounds + 1 end,
+        SOUNDKIT = { READY_CHECK = 1234 },
+        chatFrame = { AddMessage = function(_, msg) table.insert(chats, msg) end },
+    })
+
+    -- Populate replicate snapshot containing wish-listed item 1003 (gain=+10)
+    local repItems = {
+        { name = "Greatsword", count = 1, quality = 3, level = 40, buyout = 25000, bid = 20000, saleStatus = 0, itemID = 1003, link = Mock.items[1003].link },
+    }
+    NS.Scanner:SetAdapter({
+        GetNumReplicateItems = function() return #repItems end,
+        GetReplicateItemInfo = function(idx)
+            local r = repItems[idx + 1]
+            return r.name, nil, r.count, r.quality, true, r.level, nil, 0, 0, r.buyout, r.bid, nil, nil, nil, nil, r.saleStatus, r.itemID, true
+        end,
+        GetReplicateItemLink = function(idx) return repItems[idx + 1].link end,
+    })
+
+    NS.SetOption("reuseReplicate", true)
+    NS.SetOption("bargainAlerts", true)
+    assertTrue(ses:StartBrowseScan({ minQuality = 2, minLevel = 30, maxLevel = 40 }))
+    assertEq(#Mock.browseQueries, 0, "Replicate reuse must avoid SendBrowseQuery")
+    assertEq(#ses:GetResults(), 1)
+    assertEq(ses:GetResults()[1].itemID, 1003)
+    assertEq(NS.GetPreviousPrice({ itemID = 1003, itemLevel = 0, itemSuffix = 0 }), 25000, "Completed scan must record price snapshot")
+    assertEq(sounds, 1, "Wish-list hit should trigger bargain alert sound once")
+    assertTrue(#chats >= 1)
+
+    -- 2nd scan with same item does NOT spam alert again (session-deduped)
+    assertTrue(ses:StartBrowseScan({ minQuality = 2, minLevel = 30, maxLevel = 40 }))
+    assertEq(sounds, 1, "Alert must be deduped per session")
+
+    -- When replicate unavailable, falls back seamlessly to 2-stage SendBrowseQuery
+    NS.Scanner:ResetAdapter()
+    assertTrue(ses:StartBrowseScan({ minQuality = 2, minLevel = 30, maxLevel = 40 }))
+    assertEq(#Mock.browseQueries, 1, "Must fall back to SendBrowseQuery when replicate unavailable")
+    ses:CancelScan()
+    ses:ResetAdapter()
+end)
+
+test("M6: Session:ExportToAuctionator soft integration and UI end-to-end purchase pruning", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Graceful when Auctionator is absent
+    Auctionator = nil
+    local okMiss, errMiss = NS.Session:ExportToAuctionator({ { name = "Sword" } }, "FAU")
+    assertFalse(okMiss)
+    assertTrue(type(errMiss) == "string" and #errMiss > 0)
+
+    -- Soft MultiSearchExact integration
+    local exported = nil
+    Auctionator = {
+        API = {
+            v1 = {
+                MultiSearchExact = function(listName, names)
+                    exported = { listName = listName, names = names }
+                end,
+            },
+        },
+    }
+    local okExp, countExp = NS.Session:ExportToAuctionator({
+        { name = "Savage Iron Helm" },
+        { name = "Savage Iron Helm" },
+        { name = "Greatsword of Valor" },
+    }, "FAU Upgrades")
+    assertTrue(okExp)
+    assertEq(countExp, 2, "Export should dedupe item names")
+    assertEq(exported.listName, "FAU Upgrades")
+    Auctionator = nil
+
+    -- UI end-to-end: buying via popup OnAccept removes purchased auction from UI.results
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+    NS.PurchaseFlow:ResetPurchased()
+    NS.UI.rawListings = {
+        { itemKey = { itemID = 1001, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 12000, auctionID = 9991, isEstimate = false },
+    }
+    NS.UI:RefreshResults()
+    assertEq(#NS.UI.results, 1)
+    assertTrue(NS.UI:RequestBuy(NS.UI.results[1]))
+    local popupDef = StaticPopupDialogs[NS.PurchaseFlow.POPUP_KEY]
+    popupDef.OnAccept({}, Mock.popupsShown[#Mock.popupsShown].data)
+    assertEq(#NS.UI.results, 0, "Purchased auction must be removed from UI.results after OnAccept")
+    assertTrue(NS.PurchaseFlow:IsPurchased(9991))
+    NS.PurchaseFlow:ResetPurchased()
 end)
 
 -- ============================================================================
