@@ -5,17 +5,15 @@ local Eval = {}
 NS.Eval = Eval
 
 local function getItemInfo(linkOrID)
-    if C_Item and type(C_Item.GetItemInfo) == "function" then
-        return C_Item.GetItemInfo(linkOrID)
-    elseif type(GetItemInfo) == "function" then
-        return GetItemInfo(linkOrID)
+    if NS.ItemIntel and type(NS.ItemIntel.GetItemInfo) == "function" then
+        return NS.ItemIntel:GetItemInfo(linkOrID)
     end
     return nil
 end
 
 local function requestLoadItemData(itemID)
-    if itemID and C_Item and type(C_Item.RequestLoadItemDataByID) == "function" then
-        C_Item.RequestLoadItemDataByID(itemID)
+    if itemID and NS.ItemIntel and type(NS.ItemIntel.RequestLoadItemData) == "function" then
+        NS.ItemIntel:RequestLoadItemData(itemID)
     end
 end
 
@@ -26,67 +24,23 @@ local function extractItemString(link)
     return link:match("|H(item:[^|]+)|h")
 end
 
-local function buildWishListLookup(flb)
-    local byID = {}
-    local byString = {}
-    if not flb or type(flb.GetWishList) ~= "function" then
-        return byID, byString
-    end
-
-    local list = flb.GetWishList()
-    if type(list) ~= "table" then
-        return byID, byString
-    end
-
-    for i = 1, #list do
-        local entry = list[i]
-        if type(entry) == "table" then
-            if entry.id ~= nil then
-                byID[entry.id] = true
-            end
-            if type(entry.itemString) == "string" and entry.itemString ~= "" then
-                byString[entry.itemString] = true
-            end
-        elseif type(entry) == "number" then
-            byID[entry] = true
-        end
-    end
-
-    return byID, byString
-end
-
-local function getVendorPrice(flb, linkOrID, itemID, cache)
-    if not flb or type(flb.GetSources) ~= "function" then
+local function matchWishListEntry(wishIndex, itemID, itemLink)
+    if not wishIndex then
         return nil
     end
-    local cacheKey = linkOrID or itemID
-    if cacheKey == nil then
-        return nil
-    end
-    local cached = cache[cacheKey]
-    if cached ~= nil then
-        return cached ~= false and cached or nil
-    end
-
-    local sources = flb.GetSources(linkOrID)
-    if type(sources) ~= "table" and itemID and itemID ~= linkOrID then
-        sources = flb.GetSources(itemID)
-    end
-
-    local cheapest
-    if type(sources) == "table" then
-        for i = 1, #sources do
-            local src = sources[i]
-            if type(src) == "table" and src.type == "vendor" and type(src.price) == "number" and src.price > 0 then
-                if not cheapest or src.price < cheapest then
-                    cheapest = src.price
-                end
-            end
+    if itemLink then
+        local itemStr = extractItemString(itemLink)
+        if itemStr and wishIndex.byItemString and wishIndex.byItemString[itemStr] then
+            return wishIndex.byItemString[itemStr][1]
+        end
+        if wishIndex.byItemString and wishIndex.byItemString[itemLink] then
+            return wishIndex.byItemString[itemLink][1]
         end
     end
-
-    cache[cacheKey] = cheapest or false
-    return cheapest
+    if itemID and wishIndex.byItemID and wishIndex.byItemID[itemID] then
+        return wishIndex.byItemID[itemID][1]
+    end
+    return nil
 end
 
 local function getDedupeKey(raw, resolvedLink)
@@ -172,8 +126,8 @@ function Eval:EvaluateListings(rawListings, opts)
         return {}, false, stats
     end
 
-    local flb = NS.Char and NS.Char:GetFLB()
-    if not flb or type(flb.GetGain) ~= "function" then
+    local intel = NS.ItemIntel
+    if not intel or not intel:IsAvailable() then
         return {}, false, stats
     end
 
@@ -186,10 +140,8 @@ function Eval:EvaluateListings(rawListings, opts)
         local optMinGain = NS.GetOption and NS.GetOption("minGain")
         if optMinGain ~= nil then
             minGain = optMinGain
-        elseif type(flb.UPGRADE_GAIN) == "number" then
-            minGain = flb.UPGRADE_GAIN
         else
-            minGain = 0.05
+            minGain = intel:GetUpgradeThreshold()
         end
     end
 
@@ -215,17 +167,13 @@ function Eval:EvaluateListings(rawListings, opts)
 
     local minQuality = opts.minQuality
 
-    local wishByID, wishByString = buildWishListLookup(flb)
-    local vendorCache = {}
+    local wishIndex = intel:GetWishListIndex()
     local itemInfoCache = {}
-    local gainCache = {}
-    local scoreCache = {}
     local requestedLoad = {}
     local dedupeIndex = {}
     local results = {}
     local anyLoading = false
 
-    local hasInstantLookup = NS.Char and type(NS.Char.GetItemEquipLocInstant) == "function"
     local hasSlotFilter = slotFilter and slotFilter ~= "ALL" and NS.Char and type(NS.Char.MatchesSlotFilter) == "function"
 
     local function requestLoadOnce(id)
@@ -259,44 +207,6 @@ function Eval:EvaluateListings(rawListings, opts)
         return name, resolvedLink, quality, reqLevel, equipLoc, icon
     end
 
-    local function getCachedGain(linkOrID)
-        local cached = gainCache[linkOrID]
-        if cached ~= nil then
-            return cached.gain, cached.loading, cached.isLater
-        end
-        -- Never pass carried=true for auction house items.
-        local gain, loading = flb.GetGain(linkOrID, specLine)
-        local isLater = false
-        if gain == nil and not loading and includeLater then
-            gain, loading = flb.GetGain(linkOrID, specLine, { later = true })
-            if gain ~= nil then
-                isLater = true
-            end
-        end
-        gainCache[linkOrID] = {
-            gain = gain,
-            loading = loading and true or false,
-            isLater = isLater,
-        }
-        return gain, loading, isLater
-    end
-
-    local function getCachedScore(linkOrID)
-        if type(flb.ScoreItem) ~= "function" then
-            return nil, false
-        end
-        local cached = scoreCache[linkOrID]
-        if cached ~= nil then
-            return cached.score, cached.loading
-        end
-        local score, scoreLoading = flb.ScoreItem(linkOrID, false, specLine)
-        scoreCache[linkOrID] = {
-            score = score,
-            loading = scoreLoading and true or false,
-        }
-        return score, scoreLoading
-    end
-
     for i = 1, stats.totalRaw do
         local raw = rawListings[i]
         if type(raw) == "table" then
@@ -311,13 +221,8 @@ function Eval:EvaluateListings(rawListings, opts)
                 -- Synchronous zero-latency slot rejection before GetItemInfo / FLB.GetGain.
                 local slotPassed = true
                 local instantEquipLoc, instantIcon
-                if hasSlotFilter and hasInstantLookup and itemID ~= nil then
-                    instantEquipLoc, instantIcon = NS.Char:GetItemEquipLocInstant(itemID)
-                    if type(instantEquipLoc) == "string" and instantEquipLoc ~= "" then
-                        if not NS.Char:MatchesSlotFilter(instantEquipLoc, slotFilter) then
-                            slotPassed = false
-                        end
-                    end
+                if hasSlotFilter and itemID ~= nil then
+                    slotPassed, instantEquipLoc, instantIcon = intel:CanWearOrMatchSlot(itemID, slotFilter, NS.Char)
                 end
 
                 if slotPassed then
@@ -337,7 +242,7 @@ function Eval:EvaluateListings(rawListings, opts)
                     end
 
                     if slotPassed then
-                        local gain, loading, isLater = getCachedGain(linkOrID)
+                        local gain, loading, isLater = intel:GetGain(linkOrID, specLine, { fallbackLater = includeLater })
 
                         if loading then
                             requestLoadOnce(itemID)
@@ -369,7 +274,7 @@ function Eval:EvaluateListings(rawListings, opts)
                                         anyLoading = true
                                     end
 
-                                    local score, scoreLoading = getCachedScore(linkOrID)
+                                    local score, scoreLoading = intel:ScoreItem(linkOrID, specLine)
                                     if scoreLoading then
                                         requestLoadOnce(itemID)
                                         anyLoading = true
@@ -384,17 +289,11 @@ function Eval:EvaluateListings(rawListings, opts)
 
                                     local costPerGain = buyoutCopper / gain
 
-                                    local isWishList = false
-                                    if itemID and wishByID[itemID] then
-                                        isWishList = true
-                                    elseif itemLink then
-                                        local itemStr = extractItemString(itemLink)
-                                        if (itemStr and wishByString[itemStr]) or wishByString[itemLink] then
-                                            isWishList = true
-                                        end
-                                    end
+                                    local wishMatch = matchWishListEntry(wishIndex, itemID, itemLink)
+                                    local isWishList = (wishMatch ~= nil)
 
-                                    local vendorPrice = getVendorPrice(flb, linkOrID, itemID, vendorCache)
+                                    local srcInfo = intel:GetSources(linkOrID, itemID)
+                                    local vendorPrice = srcInfo.vendorPrice
                                     local slotLabel = (NS.Char and NS.Char:GetSlotLabel(equipLoc)) or ""
 
                                     local entry = {
@@ -417,7 +316,13 @@ function Eval:EvaluateListings(rawListings, opts)
                                         costPerGain = costPerGain,
                                         isLater = isLater,
                                         isWishList = isWishList,
+                                        wishListName = wishMatch and wishMatch.listName or nil,
+                                        wishListAccount = wishMatch and wishMatch.isAccount or false,
+                                        wishListBy = wishMatch and wishMatch.addedBy or nil,
                                         vendorPrice = vendorPrice,
+                                        vendorRepBlocked = srcInfo.vendorRepBlocked and true or false,
+                                        vendorRepText = srcInfo.vendorRepText,
+                                        sourceAlternatives = srcInfo.alternatives,
                                         isEstimate = raw.isEstimate and true or false,
                                     }
 

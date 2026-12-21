@@ -36,6 +36,8 @@ EXPECTED_LIBS = [
 
 EXPECTED_LUA_FILES = [
     "Core.lua",
+    "SuffixCache.lua",
+    "ItemIntel.lua",
     "Character.lua",
     "Evaluator.lua",
     "Scanner.lua",
@@ -189,14 +191,14 @@ def check_safety_invariants() -> None:
                 if not (popup_idx < pos < popup_end):
                     raise CheckFailure("PlaceBid found outside StaticPopupDialogs OnAccept handler in UI.lua!")
 
-    # 2. Never pass carried to FLB.GetGain (in Evaluator.lua or Scanner.lua)
-    for fname in ("Evaluator.lua", "Scanner.lua"):
+    # 2. Never pass carried to FLB.GetGain (in ItemIntel.lua, Evaluator.lua, or Scanner.lua)
+    for fname in ("ItemIntel.lua", "Evaluator.lua", "Scanner.lua"):
         src = (ADDON_DIR / fname).read_text(encoding="utf-8")
         code_only = re.sub(r"--[^\n]*", "", src)
         if re.search(r"\bcarried\s*=", code_only):
             raise CheckFailure(f"{fname} must never pass 'carried =' to FLB.GetGain!")
 
-    print("[PASS] Safety invariants: PlaceBid strictly inside popup OnAccept; no carried= in Evaluator.lua or Scanner.lua")
+    print("[PASS] Safety invariants: PlaceBid strictly inside popup OnAccept; no carried= in ItemIntel.lua, Evaluator.lua, or Scanner.lua")
 
 
 def check_packaging_and_scripts() -> None:

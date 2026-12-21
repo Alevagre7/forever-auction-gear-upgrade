@@ -288,18 +288,10 @@ local EQUIP_LOC_LABELS = {
 }
 
 function Char:GetFLB()
-    local flb = ForeverLevelingBiS_API
-    if type(flb) ~= "table" then
-        return nil, "ForeverLevelingBiS is not installed or enabled (ForeverLevelingBiS_API missing)."
+    if NS.ItemIntel and type(NS.ItemIntel.GetAPI) == "function" then
+        return NS.ItemIntel:GetAPI()
     end
-    if type(flb.version) ~= "number" or flb.version < MIN_FLB_VERSION then
-        return nil, string.format(
-            "ForeverLevelingBiS API v%s is unsupported (v%d+ required).",
-            tostring(flb.version),
-            MIN_FLB_VERSION
-        )
-    end
-    return flb, nil
+    return nil, "ItemIntel module is not loaded."
 end
 
 function Char:GetPlayerProfile()

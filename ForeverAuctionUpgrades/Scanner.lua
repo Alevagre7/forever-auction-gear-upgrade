@@ -9,17 +9,11 @@ local MAX_DETAIL_CANDIDATES = 1000
 local DEFAULT_MAX_DETAIL_QUERIES = 0 -- 0 = All / uncapped (bounded by MAX_DETAIL_CANDIDATES)
 local MAX_DETAIL_PAGES_MULTI = 3
 local MAX_DETAIL_PAGES_DEDUPED = 1
-local MAX_SUFFIX_CACHE_ENTRIES = 3000
 local PARTIAL_EMIT_INTERVAL = 3
 local RESPONSE_TIMEOUT_SECONDS = 8
 local THROTTLE_RETRY_SECONDS = 1
 local MAX_THROTTLE_RETRIES = 12
 local MAX_DROPPED_RETRIES = 2
-
--- Fallback in-memory cache used only if ForeverAuctionUpgradesDB is not yet initialized
-local fallbackSuffixCache = {}
-local suffixCacheRef = nil
-local suffixCacheCount = 0
 
 local function NewScanStats(scanMode)
     return {
@@ -121,77 +115,10 @@ local function CopyOpts(opts)
     return copy
 end
 
-local function Now()
-    if type(time) == "function" then
-        return tonumber(time()) or 0
-    end
-    if type(GetTime) == "function" then
-        return tonumber(GetTime()) or 0
-    end
-    if os and type(os.time) == "function" then
-        return tonumber(os.time()) or 0
-    end
-    return 0
-end
-
-local function GetSuffixCacheTable()
-    local db = _G and _G.ForeverAuctionUpgradesDB
-    if type(db) == "table" then
-        if type(db.suffixCache) ~= "table" then
-            db.suffixCache = {}
-        end
-        return db.suffixCache
-    end
-    return fallbackSuffixCache
-end
-
-local function SuffixCacheKey(itemID, itemLevel, itemSuffix)
-    return string.format(
-        "%d:%d:%d",
-        tonumber(itemID) or 0,
-        tonumber(itemLevel) or 0,
-        tonumber(itemSuffix) or 0
-    )
-end
-
-local function SyncSuffixCacheCount(cache)
-    if suffixCacheRef ~= cache then
-        local count = 0
-        for _ in pairs(cache) do
-            count = count + 1
-        end
-        suffixCacheRef = cache
-        suffixCacheCount = count
-    end
-end
-
-local function PruneSuffixCache(cache)
-    local entries = {}
-    for k, v in pairs(cache) do
-        local ts = (type(v) == "table" and tonumber(v.t)) or 0
-        table.insert(entries, { key = k, t = ts })
-    end
-
-    if #entries <= MAX_SUFFIX_CACHE_ENTRIES then
-        suffixCacheCount = #entries
+local function CacheSuffixLink(itemKey, itemLink, fallbackLevel)
+    if not (NS.SuffixCache and type(NS.SuffixCache.Set) == "function") then
         return
     end
-
-    table.sort(entries, function(a, b)
-        if a.t ~= b.t then
-            return a.t < b.t
-        end
-        return a.key < b.key
-    end)
-
-    local removeCount = #entries - MAX_SUFFIX_CACHE_ENTRIES
-    for i = 1, removeCount do
-        cache[entries[i].key] = nil
-    end
-    suffixCacheCount = MAX_SUFFIX_CACHE_ENTRIES
-end
-
-local function CacheSuffixLink(itemKey, itemLink, fallbackLevel)
     if type(itemKey) ~= "table" or not itemKey.itemID then
         return
     end
@@ -199,46 +126,23 @@ local function CacheSuffixLink(itemKey, itemLink, fallbackLevel)
     if not suffix or suffix == 0 then
         return
     end
-    if type(itemLink) ~= "string" or itemLink == "" then
-        return
-    end
-
-    local cache = GetSuffixCacheTable()
-    SyncSuffixCacheCount(cache)
-
     local level = tonumber(itemKey.itemLevel) or tonumber(fallbackLevel) or 0
-    local key = SuffixCacheKey(itemKey.itemID, level, suffix)
-    local isNew = (cache[key] == nil)
-
-    cache[key] = {
-        link = itemLink,
-        t = Now(),
-    }
-
-    if isNew then
-        suffixCacheCount = suffixCacheCount + 1
-        if suffixCacheCount > MAX_SUFFIX_CACHE_ENTRIES then
-            PruneSuffixCache(cache)
-        end
-    end
+    NS.SuffixCache:Set({
+        itemID = itemKey.itemID,
+        itemLevel = level,
+        itemSuffix = suffix,
+    }, itemLink)
 end
 
 local function GetCachedSuffixLink(itemID, itemLevel, itemSuffix)
-    if not itemID or not itemSuffix or itemSuffix == 0 then
+    if not (NS.SuffixCache and type(NS.SuffixCache.Get) == "function") then
         return nil
     end
-
-    local cache = GetSuffixCacheTable()
-    local level = tonumber(itemLevel) or 0
-    local entry = cache[SuffixCacheKey(itemID, level, itemSuffix)]
-    if not entry and level ~= 0 then
-        entry = cache[SuffixCacheKey(itemID, 0, itemSuffix)]
-    end
-
-    if type(entry) == "table" and type(entry.link) == "string" and entry.link ~= "" then
-        return entry.link
-    end
-    return nil
+    return NS.SuffixCache:Get({
+        itemID = itemID,
+        itemLevel = itemLevel,
+        itemSuffix = itemSuffix,
+    })
 end
 
 local function ItemKeySignature(itemKey)
@@ -733,11 +637,7 @@ local function ShouldPruneByFLB(itemID)
         return state.flbPruneCache[itemID]
     end
 
-    local flb = nil
-    if NS.Char and NS.Char.GetFLB then
-        flb = NS.Char:GetFLB()
-    end
-    if not flb or type(flb.GetGain) ~= "function" then
+    if not (NS.ItemIntel and NS.ItemIntel:IsAvailable()) then
         return false
     end
 
@@ -745,10 +645,7 @@ local function ShouldPruneByFLB(itemID)
     local specLine = tonumber(opts.specLine) or 1
     local lookAhead = tonumber(opts.lookAheadLevels) or 0
 
-    local g, loading = flb.GetGain(itemID, specLine)
-    if g == nil and not loading and lookAhead > 0 then
-        g, loading = flb.GetGain(itemID, specLine, { later = true })
-    end
+    local g, loading = NS.ItemIntel:GetGain(itemID, specLine, { fallbackLater = (lookAhead > 0) })
 
     -- Only prune when FLB definitively returns nil (not loading): non-gear / unworn / excluded by setup.
     -- Keep any numeric gain (including negative) or loading==true so random-suffix items are never dropped.
@@ -805,13 +702,11 @@ local function ProcessBrowseBatch(batch)
                 local skip = false
 
                 -- Instant client-side slot pre-pruning (zero cache latency)
-                if hasSlotFilter and NS.Char and NS.Char.GetItemEquipLocInstant and NS.Char.MatchesSlotFilter then
-                    local equipLoc = NS.Char:GetItemEquipLocInstant(res.itemKey.itemID)
-                    if type(equipLoc) == "string" and equipLoc ~= "" then
-                        if not NS.Char:MatchesSlotFilter(equipLoc, slotFilter) then
-                            skip = true
-                            lastScanStats.prunedBySlot = lastScanStats.prunedBySlot + 1
-                        end
+                if hasSlotFilter and NS.ItemIntel and NS.ItemIntel.CanWearOrMatchSlot then
+                    local slotOk = NS.ItemIntel:CanWearOrMatchSlot(res.itemKey.itemID, slotFilter, NS.Char)
+                    if not slotOk then
+                        skip = true
+                        lastScanStats.prunedBySlot = lastScanStats.prunedBySlot + 1
                     end
                 end
 
@@ -1028,13 +923,9 @@ end
 EnsureEventFrame()
 
 function Scanner:ClearCache()
-    fallbackSuffixCache = {}
-    local db = _G and _G.ForeverAuctionUpgradesDB
-    if type(db) == "table" then
-        db.suffixCache = {}
+    if NS.SuffixCache and type(NS.SuffixCache.Clear) == "function" then
+        NS.SuffixCache:Clear()
     end
-    suffixCacheRef = nil
-    suffixCacheCount = 0
 end
 
 function Scanner:GetLastScanStats()
@@ -1125,23 +1016,19 @@ function Scanner:StartWishListScan(opts, onProgress, onComplete, onPartial)
         return false, "A scan is already in progress"
     end
 
-    local flb = nil
-    if NS.Char and NS.Char.GetFLB then
-        flb = NS.Char:GetFLB()
-    end
-
-    if not flb or (tonumber(flb.version) or 0) < 6 or type(flb.GetWishList) ~= "function" then
+    if not (NS.ItemIntel and NS.ItemIntel:SupportsWishList()) then
         return false, "Forever Leveling BiS v6+ required"
     end
 
-    local wishList = flb.GetWishList()
+    NS.ItemIntel:InvalidateWishList()
+    local wishList = NS.ItemIntel:GetWishListEntries()
     local detailQueue = {}
     local seenIDs = {}
 
     if type(wishList) == "table" then
         for i = 1, #wishList do
             local entry = wishList[i]
-            local id = type(entry) == "table" and tonumber(entry.id) or tonumber(entry)
+            local id = type(entry) == "table" and tonumber(entry.itemID) or tonumber(entry)
             if id and id > 0 and not seenIDs[id] then
                 seenIDs[id] = true
                 table.insert(detailQueue, {

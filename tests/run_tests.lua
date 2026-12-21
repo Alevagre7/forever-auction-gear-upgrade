@@ -714,6 +714,8 @@ end
 
 local TOC_FILES = {
     "ForeverAuctionUpgrades/Core.lua",
+    "ForeverAuctionUpgrades/SuffixCache.lua",
+    "ForeverAuctionUpgrades/ItemIntel.lua",
     "ForeverAuctionUpgrades/Character.lua",
     "ForeverAuctionUpgrades/Evaluator.lua",
     "ForeverAuctionUpgrades/Scanner.lua",
@@ -2313,6 +2315,259 @@ test("J6: Core.lua NS.NormalizeScanMode migration, hookFLB pcall resilience, and
     local ldbObj = Mock.ldbObjects["ForeverAuctionUpgrades"]
     ldbObj.OnTooltipShow({ AddLine = function(_, line) table.insert(ttLines, line) end })
     assertContains(ttLines[1], "v" .. NS.VERSION)
+end)
+
+-- K. Milestone 2: SuffixCache (C4) & ItemIntel (C5) deep module integration tests
+test("K1: SuffixCache true LRU eviction, missing-DB fallback, malformed cleanup, and itemLevel=0 non-collision", function()
+    resetEnvironment()
+    local NS = loadAddon()
+    local cache = NS.SuffixCache
+
+    -- 1) Missing-DB in-memory fallback
+    local isPersist = cache:Init(nil, function() return 100 end)
+    assertFalse(isPersist, "Init(nil) must report persistent=false")
+    assertEq(cache:Count(), 0)
+    assertTrue(cache:Set({ itemID = 1001, itemLevel = 42, itemSuffix = 10 }, "link-42"))
+    assertFalse(cache:Set({ itemID = 1001, itemLevel = 42, itemSuffix = 0 }, "non-suffix"))
+    assertEq(cache:Count(), 1)
+
+    -- 2) itemLevel=0 non-collision: level 42 must NOT collide with level 0!
+    assertTrue(cache:Set({ itemID = 1001, itemLevel = 0, itemSuffix = 10 }, "link-0"))
+    assertEq(cache:Get({ itemID = 1001, itemLevel = 42, itemSuffix = 10 }), "link-42")
+    assertEq(cache:Get({ itemID = 1001, itemLevel = 0, itemSuffix = 10 }), "link-0")
+    assertEq(cache:Get({ itemID = 1001, itemLevel = 99, itemSuffix = 10 }), nil, "Missing itemLevel=99 must NOT fall back to itemLevel=0")
+
+    -- 3) Deterministic LRU eviction even when clock returns the same timestamp!
+    local backing = {
+        ["bad_non_table"] = "oops",
+        ["bad_empty"] = { link = "", t = 5 },
+    }
+    assertTrue(cache:Init(backing, function() return 500 end))
+    assertEq(cache:Count(), 0, "Malformed SavedVariables entries must be sanitized on Init")
+    cache:Set({ itemID = 1, itemLevel = 10, itemSuffix = 1 }, "A", 3)
+    cache:Set({ itemID = 2, itemLevel = 10, itemSuffix = 2 }, "B", 3)
+    cache:Set({ itemID = 3, itemLevel = 10, itemSuffix = 3 }, "C", 3)
+    -- Touch A so B becomes least-recently-used
+    assertEq(cache:Get({ itemID = 1, itemLevel = 10, itemSuffix = 1 }), "A")
+    cache:Set({ itemID = 4, itemLevel = 10, itemSuffix = 4 }, "D", 3)
+    assertEq(cache:Count(), 3)
+    assertEq(cache:Get({ itemID = 2, itemLevel = 10, itemSuffix = 2 }), nil, "LRU entry B must be evicted")
+    assertEq(cache:Get({ itemID = 1, itemLevel = 10, itemSuffix = 1 }), "A", "Touched entry A must survive eviction")
+    assertEq(cache:Get({ itemID = 3, itemLevel = 10, itemSuffix = 3 }), "C")
+    assertEq(cache:Get({ itemID = 4, itemLevel = 10, itemSuffix = 4 }), "D")
+
+    -- 4) Bounded eviction past default MAX_ENTRIES (3000)
+    assertEq(cache:GetMaxEntries(), 3000)
+    local largeBacking = {}
+    cache:Init(largeBacking, function() return 1000 end)
+    for i = 1, 3005 do
+        local key = string.format("%d:40:%d", 10000 + i, i)
+        largeBacking[key] = { link = "L" .. i, t = i }
+    end
+    cache:Init(largeBacking, function() return 4000 end)
+    assertEq(cache:Count(), 3005)
+    local evicted = cache:Prune()
+    assertEq(evicted, 5, "Prune() must evict 5 oldest entries past 3000")
+    assertEq(cache:Count(), 3000)
+    assertEq(cache:Get({ itemID = 10001, itemLevel = 40, itemSuffix = 1 }), nil, "Oldest entry #1 must be evicted")
+    assertEq(cache:Get({ itemID = 10006, itemLevel = 40, itemSuffix = 6 }), "L6", "Entry #6 must survive")
+    local st = cache:GetStats()
+    assertEq(st.evictions, 5)
+    assertTrue(st.persistent)
+
+    -- /fau clearcache delegates to SuffixCache:Clear()
+    cache:Init(ForeverAuctionUpgradesDB.suffixCache)
+    cache:Set({ itemID = 555, itemLevel = 40, itemSuffix = 7 }, "L555")
+    assertEq(NS.GetSuffixCacheCount(), 1)
+    SlashCmdList["FOREVERAUCTIONUPGRADES"]("clearcache")
+    assertEq(NS.GetSuffixCacheCount(), 0)
+end)
+
+test("K2: ItemIntel v4/v6/v8 degradation, never-carried sanitization, and idempotent Subscribe", function()
+    resetEnvironment()
+    local NS = loadAddon()
+    local intel = NS.ItemIntel
+
+    -- Default v8 mock capabilities (telemetry false until a telemetry method exists)
+    assertTrue(intel:IsAvailable())
+    assertTrue(intel:SupportsWishList())
+    assertFalse(intel:SupportsTelemetry())
+    ForeverLevelingBiS_API.GetTotals = function() return { worn = 1, best = 2 } end
+    assertTrue(intel:SupportsTelemetry())
+    assertEq(intel:GetUpgradeThreshold(), 0.05)
+
+    -- Sanitization: caller attempting to pass carried=true must NEVER leak to FLB.GetGain
+    local capturedOpts = nil
+    local subCount = 0
+    local fakeFLB = {
+        version = 6,
+        UPGRADE_GAIN = 0.25,
+        GetGain = function(_, _, opts)
+            capturedOpts = opts
+            return 1.5, false
+        end,
+        ScoreItem = function(_, offHand)
+            assertFalse(offHand, "ScoreItem must always pass false as 2nd arg")
+            return 10.0, false
+        end,
+        GetWishList = function() return {} end,
+        OnChanged = function() subCount = subCount + 1 end,
+    }
+    intel:SetAdapter({ flb = fakeFLB })
+    assertEq(intel:GetVersion(), 6)
+    assertEq(intel:GetUpgradeThreshold(), 0.25)
+
+    local gain = intel:GetGain(1001, { specLine = 1, later = true, carried = true })
+    assertEq(gain, 1.5)
+    assertTrue(capturedOpts ~= nil and capturedOpts.later == true)
+    assertEq(capturedOpts.carried, nil, "ItemIntel must strip carried before calling FLB.GetGain")
+
+    local score = intel:ScoreItem(1001, 1)
+    assertEq(score, 10.0)
+
+    -- Idempotent Subscribe per FLB table identity
+    local c1 = intel:Subscribe(function() end, function() end)
+    local c2 = intel:Subscribe(function() end, function() end)
+    assertTrue(c1 and c2)
+    assertEq(subCount, 1, "Subscribe must only register once per FLB table identity")
+
+    -- v4 degradation: available, no wish list, no telemetry
+    intel:SetAdapter({ flb = { version = 4 } })
+    assertTrue(intel:IsAvailable())
+    assertFalse(intel:SupportsWishList())
+    assertFalse(intel:SupportsTelemetry())
+    assertEq(intel:GetUpgradeThreshold(), 0.05)
+
+    intel:ResetAdapter()
+end)
+
+test("K3: Rich GetSources rep-gated vendor warning suppression and alternatives in Evaluator", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local playerStanding = 5 -- Friendly (below Honored = 6)
+    GetFactionInfoByID = function(factionID)
+        if factionID == 529 then
+            return "Argent Dawn", "desc", playerStanding
+        end
+        return nil
+    end
+
+    Mock.flbSources[1005] = {
+        { type = "vendor", name = "Quartermaster Miranda", zone = "EPL", price = 20000, repFaction = 529, repStanding = 6 },
+        { type = "drop", zone = "Stratholme", npc = "Barthilas", pct = 14.5 },
+        { type = "quest", name = "A Worthy Cause", level = 40 },
+        { type = "crafted", profession = "Blacksmithing", skill = 225, bop = true },
+    }
+
+    -- Rep-blocked: vendorPrice MUST be nil (no false ! badge), vendorRepBlocked = true
+    local resBlocked = NS.Eval:EvaluateListings({
+        { itemID = 1005, buyoutCopper = 60000, auctionID = 901, isEstimate = false },
+    }, {})
+    assertEq(#resBlocked, 1)
+    assertEq(resBlocked[1].vendorPrice, nil, "Rep-blocked vendor must suppress vendorPrice warning")
+    assertTrue(resBlocked[1].vendorRepBlocked, "vendorRepBlocked flag must be set")
+    assertContains(resBlocked[1].vendorRepText, "Honored")
+    assertContains(resBlocked[1].vendorRepText, "Argent Dawn")
+    assertEq(#resBlocked[1].sourceAlternatives, 4)
+
+    -- Now player hits Honored (6): vendorPrice becomes active (20000)!
+    playerStanding = 6
+    NS.ItemIntel:InvalidateCache()
+    local resOpen = NS.Eval:EvaluateListings({
+        { itemID = 1005, buyoutCopper = 60000, auctionID = 901, isEstimate = false },
+    }, {})
+    assertEq(resOpen[1].vendorPrice, 20000, "Accessible vendor must surface vendorPrice=20000")
+    assertFalse(resOpen[1].vendorRepBlocked)
+end)
+
+test("K4: Multi-list and Account GetWishLists() preserving random-suffix itemString and addedBy alt tag", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local bearLink = "|cff0070dd|Hitem:1002::::::777::40:::::|h[Breastplate of the Bear]|h|r"
+    local bearStr = "item:1002::::::777::40:::::"
+    local wrongSuffixLink = "|cff0070dd|Hitem:1002::::::888::40:::::|h[Breastplate of the Owl]|h|r"
+
+    ForeverLevelingBiS_API.GetWishLists = function()
+        return {
+            {
+                name = "Main Raid Prep",
+                account = false,
+                items = {
+                    { id = 1002, itemString = bearStr },
+                },
+            },
+            {
+                name = "Shared BoE Finds",
+                account = true,
+                items = {
+                    { id = 1003, by = "AltMage" },
+                },
+            },
+        }
+    end
+    NS.ItemIntel:InvalidateWishList()
+
+    local entries = NS.ItemIntel:GetWishListEntries()
+    assertEq(#entries, 2)
+    assertEq(entries[1].itemString, bearStr)
+    assertEq(entries[1].listName, "Main Raid Prep")
+    assertFalse(entries[1].isAccount)
+    assertEq(entries[2].itemID, 1003)
+    assertEq(entries[2].listName, "Shared BoE Finds")
+    assertTrue(entries[2].isAccount)
+    assertEq(entries[2].addedBy, "AltMage")
+
+    -- Evaluator attaches wishList metadata and preserves isWishList compatibility
+    local res = NS.Eval:EvaluateListings({
+        { itemID = 1002, itemLink = bearLink, buyoutCopper = 20000, auctionID = 1 },
+        { itemID = 1003, buyoutCopper = 30000, auctionID = 2 },
+        { itemID = 1002, itemLink = wrongSuffixLink, buyoutCopper = 40000, auctionID = 3 },
+    }, { dedupeByItem = false })
+    assertEq(#res, 3)
+    assertTrue(res[1].isWishList)
+    assertEq(res[1].wishListName, "Main Raid Prep")
+    assertFalse(res[1].wishListAccount)
+    assertTrue(res[2].isWishList)
+    assertEq(res[2].wishListName, "Shared BoE Finds")
+    assertTrue(res[2].wishListAccount)
+    assertEq(res[2].wishListBy, "AltMage")
+end)
+
+test("K5: Cached GetCharacterTelemetry() does not re-call GetTotals until invalidated or FLB_CHANGED", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local totalsCalls = 0
+    ForeverLevelingBiS_API.GetTotals = function(line)
+        totalsCalls = totalsCalls + 1
+        return { worn = 42 + line, best = 100 }
+    end
+    ForeverLevelingBiS_API.GetHit = function() return 4 end
+    ForeverLevelingBiS_API.GetWeights = function() return { STR = 2.0, AGI = 1.5 }, { source = "default" } end
+
+    local t1 = NS.ItemIntel:GetCharacterTelemetry(1)
+    local t2 = NS.ItemIntel:GetCharacterTelemetry(1)
+    assertEq(totalsCalls, 1, "GetTotals must be cached per specLine")
+    assertEq(t1.bisPercent, 43)
+    assertEq(t2.hit, 4)
+    assertEq(t2.weights.STR, 2.0)
+
+    -- Different specLine queries once and caches separately
+    local tLine2 = NS.ItemIntel:GetCharacterTelemetry(2)
+    assertEq(totalsCalls, 2)
+    assertEq(tLine2.bisPercent, 44)
+
+    -- InvalidateTelemetry forces refresh
+    NS.ItemIntel:InvalidateTelemetry()
+    NS.ItemIntel:GetCharacterTelemetry(1)
+    assertEq(totalsCalls, 3, "InvalidateTelemetry must trigger fresh GetTotals call")
+
+    -- FLB_CHANGED clears telemetry cache via Subscribe hook
+    for i = 1, #Mock.flbChangedListeners do Mock.flbChangedListeners[i]() end
+    NS.ItemIntel:GetCharacterTelemetry(1)
+    assertEq(totalsCalls, 4, "FLB_CHANGED must invalidate telemetry cache")
 end)
 
 -- ============================================================================

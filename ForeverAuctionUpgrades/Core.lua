@@ -92,8 +92,7 @@ local CHAR_OPTION_KEYS = {
 local isReady = false
 local readyCallbacks = {}
 local eventCallbacks = {}
-local flbChangedHooked = false
-local flbWishListHooked = false
+local suffixCacheInitedFor = nil
 
 local function ensureDB()
     if type(ForeverAuctionUpgradesDB) ~= "table" then
@@ -110,6 +109,10 @@ local function ensureDB()
     end
     if type(globalDB.suffixCache) ~= "table" then
         globalDB.suffixCache = {}
+    end
+    if NS.SuffixCache and type(NS.SuffixCache.Init) == "function" and suffixCacheInitedFor ~= globalDB.suffixCache then
+        NS.SuffixCache:Init(globalDB.suffixCache)
+        suffixCacheInitedFor = globalDB.suffixCache
     end
 
     if globalDB.options.scanMode == nil then
@@ -461,38 +464,20 @@ function NS.FireCallback(event, ...)
 end
 
 local function hookFLB()
-    if not (NS.Char and type(NS.Char.GetFLB) == "function") then
+    if not (NS.ItemIntel and type(NS.ItemIntel.Subscribe) == "function") then
         return false
     end
 
-    local flb = NS.Char:GetFLB()
-    if not flb then
-        return false
-    end
-
-    if not flbChangedHooked and type(flb.OnChanged) == "function" then
-        local ok, err = pcall(flb.OnChanged, function(...)
+    local changedOk, wishListOk = NS.ItemIntel:Subscribe(
+        function(...)
             NS.FireCallback("FLB_CHANGED", ...)
-        end)
-        if ok then
-            flbChangedHooked = true
-        else
-            NS.Print("Failed to register FLB.OnChanged: " .. tostring(err))
-        end
-    end
-
-    if not flbWishListHooked and type(flb.OnWishListChanged) == "function" then
-        local ok, err = pcall(flb.OnWishListChanged, function(...)
+        end,
+        function(...)
             NS.FireCallback("WISHLIST_CHANGED", ...)
-        end)
-        if ok then
-            flbWishListHooked = true
-        else
-            NS.Print("Failed to register FLB.OnWishListChanged: " .. tostring(err))
         end
-    end
+    )
 
-    return true
+    return changedOk or wishListOk or (type(NS.ItemIntel.IsAvailable) == "function" and NS.ItemIntel:IsAvailable())
 end
 
 local function flushReady()
@@ -578,6 +563,17 @@ local function printDebug()
             ))
         end
     end
+    if NS.SuffixCache and type(NS.SuffixCache.GetStats) == "function" then
+        local cs = NS.SuffixCache:GetStats()
+        NS.Print(string.format(
+            "SuffixCache: count=%d, hits=%d, misses=%d, evictions=%d, persistent=%s",
+            tonumber(cs.count) or 0,
+            tonumber(cs.hits) or 0,
+            tonumber(cs.misses) or 0,
+            tonumber(cs.evictions) or 0,
+            tostring(cs.persistent)
+        ))
+    end
 end
 
 local function handleSlashCommand(msg)
@@ -620,13 +616,8 @@ local function handleSlashCommand(msg)
             NS.Print("Minimap module is not available.")
         end
     elseif cmd == "clearcache" then
-        if NS.Scanner and type(NS.Scanner.ClearCache) == "function" then
-            NS.Scanner:ClearCache()
-        else
-            local globalDB = ensureDB()
-            for k in pairs(globalDB.suffixCache) do
-                globalDB.suffixCache[k] = nil
-            end
+        if NS.SuffixCache and type(NS.SuffixCache.Clear) == "function" then
+            NS.SuffixCache:Clear()
         end
         NS.Print("Cleared suffix-link cache.")
     elseif cmd == "reset" then
@@ -640,6 +631,13 @@ local function handleSlashCommand(msg)
     else
         printHelp()
     end
+end
+
+function NS.GetSuffixCacheCount()
+    if NS.SuffixCache and type(NS.SuffixCache.Count) == "function" then
+        return NS.SuffixCache:Count()
+    end
+    return 0
 end
 
 NS.HandleSlashCommand = handleSlashCommand
