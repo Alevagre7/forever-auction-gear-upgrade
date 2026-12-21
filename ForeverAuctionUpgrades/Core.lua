@@ -102,6 +102,109 @@ local eventCallbacks = {}
 local suffixCacheInitedFor = nil
 local sessionSnoozed = {}
 local snapshotSeq = 0
+local fallbackMinimapDB = { hide = false }
+
+local FILTER_PRESETS = {
+    {
+        key = "default",
+        label = "Default",
+        description = "Balanced current-level scan with no gold cap.",
+        options = {
+            includeWeapons = true,
+            includeArmor = true,
+            minLevelOffset = 10,
+            lookAheadLevels = 0,
+            maxGold = 0,
+            canAffordOnly = false,
+            multiSpec = false,
+            slotFilter = "ALL",
+        },
+    },
+    {
+        key = "cheap",
+        label = "Cheap Now",
+        description = "Affordable upgrades up to 5g usable right now.",
+        options = {
+            lookAheadLevels = 0,
+            minLevelOffset = 8,
+            maxGold = 5,
+            canAffordOnly = true,
+            includeWeapons = true,
+            includeArmor = true,
+        },
+    },
+    {
+        key = "bis5",
+        label = "Lvl+5 BiS",
+        description = "Plan ahead up to 5 levels with no budget cap.",
+        options = {
+            lookAheadLevels = 5,
+            minLevelOffset = 6,
+            maxGold = 0,
+            canAffordOnly = false,
+            includeWeapons = true,
+            includeArmor = true,
+        },
+    },
+    {
+        key = "weapons",
+        label = "Weapons Only",
+        description = "Focus exclusively on weapon upgrades.",
+        options = {
+            includeWeapons = true,
+            includeArmor = false,
+            slotFilter = "ALL",
+        },
+    },
+    {
+        key = "armor",
+        label = "Armor Only",
+        description = "Focus exclusively on armor & accessory upgrades.",
+        options = {
+            includeWeapons = false,
+            includeArmor = true,
+            slotFilter = "ALL",
+        },
+    },
+}
+
+local function copyPreset(preset)
+    local optsCopy = {}
+    for k, v in pairs(preset.options) do
+        optsCopy[k] = v
+    end
+    return {
+        key = preset.key,
+        label = preset.label,
+        description = preset.description,
+        options = optsCopy,
+    }
+end
+
+function NS.GetFilterPresets()
+    local list = {}
+    for i = 1, #FILTER_PRESETS do
+        list[i] = copyPreset(FILTER_PRESETS[i])
+    end
+    return list
+end
+
+function NS.ApplyFilterPreset(presetKey)
+    if type(presetKey) ~= "string" or presetKey == "" then
+        return false, "Preset key required"
+    end
+    local target = string.lower(presetKey)
+    for i = 1, #FILTER_PRESETS do
+        local preset = FILTER_PRESETS[i]
+        if preset.key == target then
+            for k, v in pairs(preset.options) do
+                NS.SetOption(k, v)
+            end
+            return true, copyPreset(preset)
+        end
+    end
+    return false, "Unknown preset: " .. tostring(presetKey)
+end
 
 local function readNow()
     if type(time) == "function" then
@@ -240,7 +343,10 @@ end
 
 function NS.GetMinimapDB()
     local globalDB = ensureDB()
-    return globalDB.minimap
+    if type(globalDB) == "table" and type(globalDB.minimap) == "table" then
+        return globalDB.minimap
+    end
+    return fallbackMinimapDB
 end
 
 function NS.GetOption(key)
@@ -588,14 +694,17 @@ end
 
 local function printHelp()
     NS.Print("Commands (/fau or /foreverah):")
-    NS.Print("  /fau [toggle]   - Show or hide the upgrade finder panel")
-    NS.Print("  /fau scan       - Scan the Auction House for upgrades")
-    NS.Print("  /fau wishlist   - Scan the Auction House for FLB Wish List items")
-    NS.Print("  /fau minimap    - Toggle the minimap button")
-    NS.Print("  /fau clearcache - Clear the persistent suffix-link cache")
-    NS.Print("  /fau reset      - Reset all filter options to defaults")
-    NS.Print("  /fau debug      - Print diagnostic information")
-    NS.Print("  /fau help       - Show this help message")
+    NS.Print("  /fau [toggle]              - Show or hide the upgrade finder panel")
+    NS.Print("  /fau scan                  - Scan the Auction House for upgrades")
+    NS.Print("  /fau wishlist              - Scan the Auction House for FLB Wish List items")
+    NS.Print("  /fau presets [key]         - List or apply quick filter presets")
+    NS.Print("  /fau basket                - Show the current Upgrade Basket plan")
+    NS.Print("  /fau clearignore [session] - Clear ignored items (or session snoozes only)")
+    NS.Print("  /fau minimap               - Toggle the minimap button")
+    NS.Print("  /fau clearcache            - Clear the persistent suffix-link cache")
+    NS.Print("  /fau reset                 - Reset all filter options to defaults")
+    NS.Print("  /fau debug                 - Print diagnostic information")
+    NS.Print("  /fau help                  - Show this help message")
 end
 
 local function printDebug()
@@ -619,7 +728,7 @@ local function printDebug()
     end
     local scanning = NS.Scanner and type(NS.Scanner.IsScanning) == "function" and NS.Scanner:IsScanning() or false
     NS.Print(string.format(
-        "Options: maxGold=%s, autoLevel=%s, lookAhead=%s, minGain=%s, slot=%s, sort=%s, specLine=%s, scanMode=%s, detailLimit=%s, scanning=%s",
+        "Options: maxGold=%s, autoLevel=%s, lookAhead=%s, minGain=%s, slot=%s, sort=%s, specLine=%s, scanMode=%s, detailLimit=%s, canAfford=%s, multiSpec=%s, weapons=%s, armor=%s, scanning=%s",
         tostring(NS.GetOption("maxGold")),
         tostring(NS.GetOption("autoLevel")),
         tostring(NS.GetOption("lookAheadLevels")),
@@ -629,15 +738,21 @@ local function printDebug()
         tostring(NS.GetOption("specLine")),
         tostring(NS.GetOption("scanMode")),
         tostring(NS.GetOption("detailLimit")),
+        tostring(NS.GetOption("canAffordOnly")),
+        tostring(NS.GetOption("multiSpec")),
+        tostring(NS.GetOption("includeWeapons")),
+        tostring(NS.GetOption("includeArmor")),
         tostring(scanning)
     ))
     if NS.Scanner and type(NS.Scanner.GetLastScanStats) == "function" then
         local s = NS.Scanner:GetLastScanStats()
         if type(s) == "table" and s.scanMode then
             NS.Print(string.format(
-                "LastScan [%s]: seen=%d, pruned(slot=%d,key=%d,flb=%d), cacheHits=%d, detail=%d/%d (cand=%d,skipped=%d), raw=%d",
+                "LastScan [%s]: seen=%d (trunc=%s,rep=%s), pruned(slot=%d,key=%d,flb=%d), cacheHits=%d, detail=%d/%d (cand=%d,dropped=%d,skipped=%d), raw=%d",
                 tostring(s.scanMode),
                 tonumber(s.browseTotalSeen) or 0,
+                tostring(s.browseTruncated == true),
+                tostring(s.replicateUsed == true),
                 tonumber(s.prunedBySlot) or 0,
                 tonumber(s.prunedByKeyInfo) or 0,
                 tonumber(s.prunedByFLB) or 0,
@@ -645,6 +760,7 @@ local function printDebug()
                 tonumber(s.detailInspected) or 0,
                 tonumber(s.detailQueued) or 0,
                 tonumber(s.detailCandidates) or 0,
+                tonumber(s.candidatesDropped) or 0,
                 tonumber(s.skippedByCap) or 0,
                 tonumber(s.rawCount) or 0
             ))
@@ -661,11 +777,47 @@ local function printDebug()
             tostring(cs.persistent)
         ))
     end
+    local ig = NS.GetIgnoredCount()
+    NS.Print(string.format(
+        "State: ignored(perm=%d,session=%d), priceSnapshots=%d",
+        tonumber(ig.permanent) or 0,
+        tonumber(ig.session) or 0,
+        tonumber(NS.GetSnapshotCount()) or 0
+    ))
+end
+
+local function printBasket()
+    local plan = NS.Session and type(NS.Session.GetBasketPlan) == "function" and NS.Session:GetBasketPlan() or nil
+    if type(plan) ~= "table" or type(plan.items) ~= "table" or #plan.items == 0 then
+        NS.Print("No Upgrade Basket plan yet. Run a scan with a budget (or gold in bags) first.")
+        return
+    end
+    local fmt = (NS.Eval and type(NS.Eval.FormatCopper) == "function")
+        and function(c) return NS.Eval:FormatCopper(c) end
+        or function(c) return tostring(c or 0) .. "c" end
+    NS.Print(string.format(
+        "Upgrade Basket: %d item(s), total %s, +%.2f gain, %s left:",
+        #plan.items,
+        fmt(plan.totalCost),
+        tonumber(plan.totalGain) or 0,
+        fmt(plan.remainingBudget)
+    ))
+    local limit = math.min(#plan.items, 5)
+    for i = 1, limit do
+        local item = plan.items[i]
+        local label = item.itemLink or item.name or ("Item #" .. tostring(item.itemID or "?"))
+        NS.Print(string.format("  %d. %s (+%.2f, %s)", i, label, tonumber(item.gain) or 0, fmt(item.buyoutCopper)))
+    end
+    if #plan.items > limit then
+        NS.Print(string.format("  ...and %d more.", #plan.items - limit))
+    end
 end
 
 local function handleSlashCommand(msg)
-    local cmd = string.lower(tostring(msg or ""))
-    cmd = cmd:match("^%s*(%S*)") or ""
+    local lower = string.lower(tostring(msg or ""))
+    local cmd, arg = lower:match("^%s*(%S*)%s*(%S*)")
+    cmd = cmd or ""
+    arg = arg or ""
 
     if cmd == "" or cmd == "toggle" then
         if NS.UI and type(NS.UI.Toggle) == "function" then
@@ -690,6 +842,44 @@ local function handleSlashCommand(msg)
             NS.UI:StartWishListScan()
         else
             NS.Print("Wish List UI is not available.")
+        end
+    elseif cmd == "presets" or cmd == "preset" then
+        if arg == "" then
+            NS.Print("Available filter presets (/fau presets <key>):")
+            for i = 1, #FILTER_PRESETS do
+                local p = FILTER_PRESETS[i]
+                NS.Print(string.format("  %s - %s: %s", p.key, p.label, p.description))
+            end
+        else
+            local ok, res = NS.ApplyFilterPreset(arg)
+            if ok then
+                NS.Print("Applied preset: " .. tostring(res.label) .. ".")
+                if NS.UI and type(NS.UI.SyncControlsFromOptions) == "function" then
+                    NS.UI:SyncControlsFromOptions()
+                end
+                if NS.Session and type(NS.Session.RefreshResults) == "function" then
+                    NS.Session:RefreshResults()
+                elseif NS.UI and type(NS.UI.RefreshResults) == "function" then
+                    NS.UI:RefreshResults()
+                end
+            else
+                NS.Print(tostring(res) .. ". Type /fau presets to list keys.")
+            end
+        end
+    elseif cmd == "basket" then
+        printBasket()
+    elseif cmd == "clearignore" then
+        local sessionOnly = (arg == "session") and true or nil
+        local cleared = NS.ClearIgnoredItems(sessionOnly)
+        if sessionOnly then
+            NS.Print(string.format("Cleared %d session-snoozed item(s).", cleared))
+        else
+            NS.Print(string.format("Cleared %d ignored/snoozed item(s).", cleared))
+        end
+        if NS.Session and type(NS.Session.RefreshResults) == "function" then
+            NS.Session:RefreshResults()
+        elseif NS.UI and type(NS.UI.RefreshResults) == "function" then
+            NS.UI:RefreshResults()
         end
     elseif cmd == "minimap" then
         if NS.Minimap and type(NS.Minimap.Toggle) == "function" then
@@ -838,6 +1028,11 @@ function NS.GetIgnoredCount()
         permanent = countTableKeys(charDB.ignoredItems),
         session = countTableKeys(sessionSnoozed),
     }
+end
+
+function NS.GetSnapshotCount()
+    local globalDB = ensureDB()
+    return countTableKeys(globalDB.priceSnapshots)
 end
 
 function NS.GetPreviousPrice(itemKeyOrID)

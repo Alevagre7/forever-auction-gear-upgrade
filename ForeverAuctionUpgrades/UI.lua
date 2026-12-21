@@ -4,9 +4,11 @@ local UI = {}
 NS.UI = UI
 
 local PANEL_WIDTH = 560
-local PANEL_HEIGHT = 540
+local PANEL_HEIGHT = 560
 local ROW_HEIGHT = 24
 local ROW_WIDTH = 516
+local MIN_DOCK_WIDTH = 360
+local MIN_PANEL_SCALE = 0.65
 
 local LOOKAHEAD_STEPS = { 0, 3, 5, 10 }
 
@@ -17,27 +19,15 @@ local QUALITY_OPTIONS = {
 }
 
 local SORT_OPTIONS = {
-    { mode = "PRICE", label = "Cheapest", width = 86 },
-    { mode = "VALUE", label = "Best Value", width = 92 },
-    { mode = "GAIN", label = "Biggest Gain", width = 98 },
+    { mode = "PRICE", label = "Cheapest", width = 80 },
+    { mode = "VALUE", label = "Best Value", width = 86 },
+    { mode = "GAIN", label = "Biggest Gain", width = 92 },
 }
 
 local SCAN_MODE_OPTIONS = {
-    {
-        value = "BALANCED",
-        shortLabel = "Balanced",
-        label = "Balanced (Fast estimates + uncached suffixes)",
-    },
-    {
-        value = "FAST",
-        shortLabel = "Fast",
-        label = "Fast (Browse + cached suffixes only, ~1-2s)",
-    },
-    {
-        value = "EXACT",
-        shortLabel = "Exact",
-        label = "Exact (Full Stage 2 exact buyouts for all items)",
-    },
+    { value = "BALANCED", shortLabel = "Balanced", label = "Balanced (Fast estimates + uncached suffixes)" },
+    { value = "FAST", shortLabel = "Fast", label = "Fast (Browse + cached suffixes only, ~1-2s)" },
+    { value = "EXACT", shortLabel = "Exact", label = "Exact (Full Stage 2 exact buyouts for all items)" },
 }
 
 local DEPTH_OPTIONS = {
@@ -132,6 +122,17 @@ local function SetOption(key, value)
     end
 end
 
+local function GetPlayerMoney()
+    if type(GetMoney) == "function" then
+        return tonumber(GetMoney()) or 0
+    end
+    return 0
+end
+
+local function IsAuctionatorAvailable()
+    return Auctionator and type(Auctionator.API) == "table" and type(Auctionator.API.v1) == "table" and true or false
+end
+
 local function GetQualityHex(quality)
     local q = tonumber(quality) or 1
     if GetItemQualityColor then
@@ -178,14 +179,13 @@ local function FormatCostPerGain(cpg)
     return NS.Eval:FormatCostPerGain(cpg)
 end
 
-local function IsAuctionHouseOpen()
-    if UI.isAuctionHouseOpen then
-        return true
+local function FormatSpecLineLabel(line, idx)
+    local label = (line and (line.label or line.spec)) or ("Spec " .. tostring(idx))
+    if line and line.setup and line.setup ~= "" and not string.find(label, line.setup, 1, true) then
+        label = label .. " (" .. line.setup .. ")"
     end
-    if AuctionHouseFrame and type(AuctionHouseFrame.IsShown) == "function" then
-        return AuctionHouseFrame:IsShown() and true or false
-    end
-    return false
+    local tag = (idx == 1) and "Main: " or ("Off " .. tostring(idx - 1) .. ": ")
+    return tag .. label
 end
 
 local function CreateLabel(parent, fontObject, text, justify)
@@ -219,7 +219,7 @@ end
 
 local function CreateCheckOption(parent, labelText, onClick)
     local cb = CreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
-    SafeCall(cb, "SetSize", 22, 22)
+    SafeCall(cb, "SetSize", 20, 20)
     local label = CreateLabel(parent, "GameFontHighlightSmall", labelText, "LEFT")
     SafeCall(label, "SetPoint", "LEFT", cb, "RIGHT", 2, 0)
     cb.label = label
@@ -289,25 +289,93 @@ UI.dropdownActiveCount = 0
 UI.dropdownAnchor = nil
 UI.dropdownColumns = 1
 UI.dropdownRows = 0
-UI.scanSessionId = 0
-UI.hasDeliveredFirstPartial = false
-UI.pendingPartialRefresh = false
-UI.lastScanProgressText = nil
 UI.reopenButton = nil
 UI.shownCloseTip = false
+UI.reopenOffset = nil
+UI.panelScale = 1.0
+UI.dockSide = "RIGHT"
 
 -- ============================================================================
--- Docking, Header, Banner, Controls Sync
+-- C9: Unified Panel Visibility & Smart Docking Seam
 -- ============================================================================
+
+function UI:IsAuctionHouseOpen()
+    if self.isAuctionHouseOpen then
+        return true
+    end
+    if AuctionHouseFrame and type(AuctionHouseFrame.IsShown) == "function" then
+        return AuctionHouseFrame:IsShown() and true or false
+    end
+    return false
+end
+
+function UI:SetPanelOpen(open, reason)
+    if not self.initialized then
+        self:Init()
+    end
+    local flag = open and true or false
+    if self:IsAuctionHouseOpen() or reason == "force" then
+        SetOption("panelOpen", flag)
+    end
+    if flag then
+        self:Show()
+    else
+        self:Hide()
+    end
+    return flag
+end
+
+function UI:RequestScanFromLauncher()
+    self:SetPanelOpen(true, "launcher")
+    if self:IsAuctionHouseOpen() then
+        return self:StartScan()
+    end
+    self:SetStatus("Open the Auction House to scan")
+    return false, "Auction House is closed"
+end
 
 function UI:UpdateDocking()
     if not self.panel then
         return
     end
     SafeCall(self.panel, "ClearAllPoints")
-    local ahOpen = IsAuctionHouseOpen()
+    local ahOpen = self:IsAuctionHouseOpen()
     if ahOpen and AuctionHouseFrame then
-        SafeCall(self.panel, "SetPoint", "TOPLEFT", AuctionHouseFrame, "TOPRIGHT", 6, 0)
+        local uiWidth = (UIParent and SafeCall(UIParent, "GetWidth")) or 0
+        local ahRight = SafeCall(AuctionHouseFrame, "GetRight") or 0
+        local ahLeft = SafeCall(AuctionHouseFrame, "GetLeft") or 0
+        local scale = 1.0
+        local side = "RIGHT"
+
+        if type(uiWidth) == "number" and uiWidth > 0 and type(ahRight) == "number" and ahRight > 0 then
+            local availRight = uiWidth - ahRight - 8
+            if availRight >= PANEL_WIDTH then
+                scale = 1.0
+                side = "RIGHT"
+            elseif availRight >= MIN_DOCK_WIDTH then
+                scale = math.max(MIN_PANEL_SCALE, availRight / PANEL_WIDTH)
+                side = "RIGHT"
+            elseif type(ahLeft) == "number" and ahLeft >= MIN_DOCK_WIDTH then
+                scale = math.min(1.0, math.max(MIN_PANEL_SCALE, (ahLeft - 8) / PANEL_WIDTH))
+                side = "LEFT"
+            else
+                scale = math.max(MIN_PANEL_SCALE, math.min(1.0, (uiWidth - 16) / (PANEL_WIDTH + 20)))
+                side = "EDGE"
+            end
+        end
+
+        SafeCall(self.panel, "SetScale", scale)
+        self.panelScale = scale
+        self.dockSide = side
+
+        if side == "RIGHT" then
+            SafeCall(self.panel, "SetPoint", "TOPLEFT", AuctionHouseFrame, "TOPRIGHT", 6, 0)
+        elseif side == "LEFT" then
+            SafeCall(self.panel, "SetPoint", "TOPRIGHT", AuctionHouseFrame, "TOPLEFT", -6, 0)
+        else
+            SafeCall(self.panel, "SetPoint", "TOPRIGHT", UIParent, "TOPRIGHT", -4, -40)
+        end
+
         local ahHeight = SafeCall(AuctionHouseFrame, "GetHeight")
         if type(ahHeight) == "number" and ahHeight >= 460 and ahHeight <= 680 then
             SafeCall(self.panel, "SetHeight", ahHeight)
@@ -316,8 +384,11 @@ function UI:UpdateDocking()
         end
         self.isDocked = true
     else
+        SafeCall(self.panel, "SetScale", 1.0)
         SafeCall(self.panel, "SetPoint", "CENTER", UIParent, "CENTER", 0, 0)
         SafeCall(self.panel, "SetHeight", PANEL_HEIGHT)
+        self.panelScale = 1.0
+        self.dockSide = "CENTER"
         self.isDocked = false
     end
 end
@@ -326,11 +397,13 @@ function UI:UpdateReopenButton()
     if not self.reopenButton then
         return
     end
-    local ahOpen = IsAuctionHouseOpen()
+    local ahOpen = self:IsAuctionHouseOpen()
     local panelShown = (self.panel and SafeCall(self.panel, "IsShown")) and true or false
     if ahOpen and not panelShown then
         SafeCall(self.reopenButton, "ClearAllPoints")
-        if AuctionHouseFrame then
+        if self.reopenOffset and type(self.reopenOffset.x) == "number" and type(self.reopenOffset.y) == "number" then
+            SafeCall(self.reopenButton, "SetPoint", self.reopenOffset.point or "CENTER", UIParent, self.reopenOffset.relPoint or "CENTER", self.reopenOffset.x, self.reopenOffset.y)
+        elseif AuctionHouseFrame then
             SafeCall(self.reopenButton, "SetPoint", "TOPLEFT", AuctionHouseFrame, "TOPRIGHT", 4, -36)
         else
             SafeCall(self.reopenButton, "SetPoint", "CENTER", UIParent, "CENTER", 0, 0)
@@ -369,6 +442,7 @@ function UI:SyncFromSession(st, reason)
     end
     if reason == "refresh" or reason == "complete" or reason == "cancelled" or reason == "purchased" then
         self:UpdateHeaderAndBanner()
+        self:UpdateInfoStrip()
         self:RenderResults()
         self:UpdateActionButtons()
         self:UpdateFooter()
@@ -388,6 +462,41 @@ function UI:GetFLBAndProfile()
         profile = NS.Char:GetPlayerProfile()
     end
     return flb, reason, profile
+end
+
+function UI:GetNormalizedScanMode()
+    return NS.NormalizeScanMode({
+        scanMode = GetOption("scanMode"),
+        exactBuyoutsOnly = GetOption("exactBuyoutsOnly"),
+        fastScan = GetOption("fastScan"),
+    })
+end
+
+function UI:FormatTelemetryLine(specLine)
+    if not (NS.ItemIntel and type(NS.ItemIntel.GetCharacterTelemetry) == "function") then
+        return ""
+    end
+    local tel = NS.ItemIntel:GetCharacterTelemetry(specLine or tonumber(GetOption("specLine")) or 1)
+    if type(tel) ~= "table" then
+        return ""
+    end
+    local parts = {}
+    if type(tel.bisPercent) == "number" and tel.bisPercent > 0 then
+        parts[#parts + 1] = string.format("%.0f%% BiS", tel.bisPercent)
+    end
+    if type(tel.hit) == "table" and tel.hit.value ~= nil then
+        local cap = tel.hit.cap
+        parts[#parts + 1] = cap and string.format("Hit %.1f/%.0f%%", tonumber(tel.hit.value) or 0, tonumber(cap) or 0) or string.format("Hit %.1f%%", tonumber(tel.hit.value) or 0)
+    end
+    if type(tel.expertise) == "table" and tel.expertise.value ~= nil then
+        local cap = tel.expertise.cap
+        parts[#parts + 1] = cap and string.format("Exp %.1f/%.1f%%", tonumber(tel.expertise.value) or 0, tonumber(cap) or 0) or string.format("Exp %.1f%%", tonumber(tel.expertise.value) or 0)
+    end
+    if type(tel.defense) == "table" and tel.defense.value ~= nil then
+        local cap = tel.defense.cap
+        parts[#parts + 1] = cap and string.format("Def %d/%d", math.floor(tonumber(tel.defense.value) or 0), math.floor(tonumber(cap) or 0)) or string.format("Def %d", math.floor(tonumber(tel.defense.value) or 0))
+    end
+    return table.concat(parts, " · ")
 end
 
 function UI:UpdateHeaderAndBanner()
@@ -415,6 +524,17 @@ function UI:UpdateHeaderAndBanner()
         SafeCall(self.summaryText, "SetText", summary)
     end
 
+    if self.telemetryText then
+        local telLine = flb and self:FormatTelemetryLine(tonumber(GetOption("specLine")) or 1) or ""
+        if telLine ~= "" then
+            SafeCall(self.telemetryText, "SetText", "|cff9ec8ff" .. telLine .. "|r")
+            SafeCall(self.telemetryText, "Show")
+        else
+            SafeCall(self.telemetryText, "SetText", "")
+            SafeCall(self.telemetryText, "Hide")
+        end
+    end
+
     if self.banner then
         if not flb then
             local msg = "ForeverLevelingBiS (v4+ API) must be installed and enabled to score upgrades."
@@ -434,125 +554,347 @@ function UI:UpdateHeaderAndBanner()
             SafeCall(self.banner, "Hide")
             if self.controlsFrame then
                 SafeCall(self.controlsFrame, "ClearAllPoints")
-                SafeCall(self.controlsFrame, "SetPoint", "TOPLEFT", self.panel, "TOPLEFT", 10, -48)
-                SafeCall(self.controlsFrame, "SetPoint", "TOPRIGHT", self.panel, "TOPRIGHT", -10, -48)
+                SafeCall(self.controlsFrame, "SetPoint", "TOPLEFT", self.panel, "TOPLEFT", 10, -56)
+                SafeCall(self.controlsFrame, "SetPoint", "TOPRIGHT", self.panel, "TOPRIGHT", -10, -56)
             end
         end
     end
 end
 
-function UI:UpdateSpecButton(profile)
-    if not self.specButton then
+function UI:FormatWishListSummaryText()
+    if not (NS.Session and type(NS.Session.GetLastWishListSummary) == "function") then
+        return nil
+    end
+    local s = NS.Session:GetLastWishListSummary()
+    if type(s) ~= "table" or (s.total or 0) <= 0 then
+        return nil
+    end
+    return string.format("WL: %d listed, %d over budget, %d not on AH", s.listed or 0, s.overBudget or 0, s.notListed or 0)
+end
+
+function UI:UpdateInfoStrip()
+    if not self.infoStrip or not self.infoStripText then
         return
     end
-    local lines = profile and profile.specLines
-    local specIdx = tonumber(GetOption("specLine")) or 1
-    if lines and #lines > 0 then
-        if specIdx < 1 or specIdx > #lines then
-            specIdx = 1
-            SetOption("specLine", 1)
+    local parts = {}
+    if NS.Session and type(NS.Session.GetStaleFilterHint) == "function" then
+        local hint = NS.Session:GetStaleFilterHint(self:BuildScanOptions())
+        if hint and hint ~= "" then
+            parts[#parts + 1] = "|cffffc040" .. hint .. "|r"
         end
-        local line = lines[specIdx]
-        local label = (line and (line.label or line.spec)) or ("Spec " .. specIdx)
-        if line and line.setup and line.setup ~= "" and not string.find(label, line.setup, 1, true) then
-            label = label .. " (" .. line.setup .. ")"
+    end
+    local wlText = self:FormatWishListSummaryText()
+    if wlText then
+        parts[#parts + 1] = "|cffffd100" .. wlText .. "|r"
+    end
+    if NS.Session and type(NS.Session.GetBasketPlan) == "function" then
+        local basket = NS.Session:GetBasketPlan()
+        if type(basket) == "table" and type(basket.items) == "table" and #basket.items > 0 then
+            parts[#parts + 1] = string.format(
+                "|cff66ddffBasket: %d items · %s · +%.1f gain|r",
+                #basket.items,
+                FormatCopper(basket.totalCost or 0),
+                tonumber(basket.totalGain) or 0
+            )
         end
-        local tag = (specIdx == 1) and "Main: " or ("Off " .. (specIdx - 1) .. ": ")
-        SafeCall(self.specButton, "SetText", tag .. label)
-        SetEnabledSafe(self.specButton, #lines > 1)
-        if self.specButton.arrowTex then
-            SafeCall(self.specButton.arrowTex, "SetAlpha", (#lines > 1) and 1.0 or 0.4)
-        end
+    end
+
+    if #parts > 0 then
+        SafeCall(self.infoStripText, "SetText", table.concat(parts, "  |  "))
+        SafeCall(self.infoStrip, "Show")
     else
-        SafeCall(self.specButton, "SetText", "Spec: Default")
-        SetEnabledSafe(self.specButton, false)
-        if self.specButton.arrowTex then
-            SafeCall(self.specButton.arrowTex, "SetAlpha", 0.4)
-        end
+        SafeCall(self.infoStripText, "SetText", "")
+        SafeCall(self.infoStrip, "Hide")
     end
 end
 
-function UI:UpdateSlotButton()
-    if not self.slotButton then
+-- ============================================================================
+-- C8: Data-Driven Filter Controls Module (replaces per-filter boilerplate)
+-- ============================================================================
+
+local FILTER_ORDER = { "specLine", "slotFilter", "minQuality", "lookAheadLevels", "scanMode", "detailLimit" }
+
+local FILTER_DEFS = {
+    specLine = {
+        buttonKey = "specButton",
+        columns = 1,
+        getItems = function(_, profile)
+            local lines = profile and profile.specLines
+            if not lines or #lines <= 1 then
+                return {}
+            end
+            local items = {}
+            for i = 1, #lines do
+                items[#items + 1] = { value = i, label = FormatSpecLineLabel(lines[i], i) }
+            end
+            return items
+        end,
+        getValue = function()
+            return tonumber(GetOption("specLine")) or 1
+        end,
+        getTextAndState = function(_, profile)
+            local lines = profile and profile.specLines
+            local idx = tonumber(GetOption("specLine")) or 1
+            if lines and #lines > 0 then
+                if idx < 1 or idx > #lines then
+                    idx = 1
+                    SetOption("specLine", 1)
+                end
+                return FormatSpecLineLabel(lines[idx], idx), (#lines > 1)
+            end
+            return "Spec: Default", false
+        end,
+        onSelect = function(ui, val, profile)
+            local lines = profile and profile.specLines
+            local idx = tonumber(val) or 1
+            if not lines or #lines == 0 or idx < 1 or idx > #lines then
+                idx = 1
+            end
+            SetOption("specLine", idx)
+            ui:UpdateFilterButton("specLine", profile)
+            ui:UpdateHeaderAndBanner()
+            ui:RefreshResults()
+        end,
+    },
+    slotFilter = {
+        buttonKey = "slotButton",
+        columns = 2,
+        getItems = function()
+            local options = (NS.Char and NS.Char.GetSlotFilterOptions and NS.Char:GetSlotFilterOptions())
+                or { { key = "ALL", label = "All Slots" } }
+            local items = {}
+            for i = 1, #options do
+                items[#items + 1] = { value = options[i].key, label = options[i].label }
+            end
+            return items
+        end,
+        getValue = function()
+            return GetOption("slotFilter") or "ALL"
+        end,
+        getTextAndState = function()
+            local currentKey = GetOption("slotFilter") or "ALL"
+            local options = (NS.Char and NS.Char.GetSlotFilterOptions and NS.Char:GetSlotFilterOptions())
+                or { { key = "ALL", label = "All Slots" } }
+            local label = "All Slots"
+            for i = 1, #options do
+                if options[i].key == currentKey then
+                    label = options[i].label
+                    break
+                end
+            end
+            return "Slot: " .. label, true
+        end,
+        onSelect = function(ui, val)
+            SetOption("slotFilter", val or "ALL")
+            ui:UpdateFilterButton("slotFilter")
+            ui:RefreshResults()
+        end,
+    },
+    minQuality = {
+        buttonKey = "qualityButton",
+        columns = 1,
+        getItems = function()
+            local items = {}
+            for i = 1, #QUALITY_OPTIONS do
+                local opt = QUALITY_OPTIONS[i]
+                items[#items + 1] = { value = opt.value, label = opt.label, hex = opt.hex }
+            end
+            return items
+        end,
+        getValue = function()
+            return tonumber(GetOption("minQuality")) or 2
+        end,
+        getTextAndState = function()
+            local current = tonumber(GetOption("minQuality")) or 2
+            local chosen = QUALITY_OPTIONS[1]
+            for i = 1, #QUALITY_OPTIONS do
+                if QUALITY_OPTIONS[i].value == current then
+                    chosen = QUALITY_OPTIONS[i]
+                    break
+                end
+            end
+            return "Min: |c" .. chosen.hex .. chosen.label .. "|r", true
+        end,
+        onSelect = function(ui, val)
+            SetOption("minQuality", tonumber(val) or 2)
+            ui:UpdateFilterButton("minQuality")
+            ui:RefreshResults()
+        end,
+    },
+    lookAheadLevels = {
+        buttonKey = "lookAheadButton",
+        columns = 1,
+        getItems = function()
+            local items = {}
+            for i = 1, #LOOKAHEAD_STEPS do
+                local step = LOOKAHEAD_STEPS[i]
+                items[#items + 1] = {
+                    value = step,
+                    label = (step == 0) and "+0 lvls (Current)" or string.format("+%d lvls", step),
+                }
+            end
+            return items
+        end,
+        getValue = function()
+            return tonumber(GetOption("lookAheadLevels")) or 0
+        end,
+        getTextAndState = function()
+            return string.format("Ahead: +%d lvls", tonumber(GetOption("lookAheadLevels")) or 0), true
+        end,
+        onSelect = function(ui, val, profile)
+            local n = math.max(0, tonumber(val) or 0)
+            SetOption("lookAheadLevels", n)
+            ui:UpdateFilterButton("lookAheadLevels")
+            ui:UpdateLevelInputs(profile)
+            ui:RefreshResults()
+        end,
+    },
+    scanMode = {
+        buttonKey = "scanModeButton",
+        columns = 1,
+        getItems = function()
+            return SCAN_MODE_OPTIONS
+        end,
+        getValue = function(ui)
+            return ui:GetNormalizedScanMode()
+        end,
+        getTextAndState = function(ui)
+            local mode = ui:GetNormalizedScanMode()
+            local chosen = SCAN_MODE_OPTIONS[1]
+            for i = 1, #SCAN_MODE_OPTIONS do
+                if SCAN_MODE_OPTIONS[i].value == mode then
+                    chosen = SCAN_MODE_OPTIONS[i]
+                    break
+                end
+            end
+            return "Mode: " .. chosen.shortLabel, true
+        end,
+        onSelect = function(ui, val)
+            local normalized = NS.NormalizeScanMode(val)
+            SetOption("scanMode", normalized)
+            SetOption("fastScan", normalized == "FAST")
+            SetOption("exactBuyoutsOnly", normalized == "EXACT")
+            ui:UpdateFilterButton("scanMode")
+            ui:UpdateFilterButton("detailLimit")
+            ui:UpdateInfoStrip()
+        end,
+    },
+    detailLimit = {
+        buttonKey = "depthButton",
+        columns = 1,
+        getItems = function(ui)
+            if ui:GetNormalizedScanMode() == "FAST" then
+                return {}
+            end
+            return DEPTH_OPTIONS
+        end,
+        getValue = function()
+            return tonumber(GetOption("detailLimit")) or 0
+        end,
+        getTextAndState = function(ui)
+            local limit = tonumber(GetOption("detailLimit")) or 0
+            local label = (limit <= 0) and "All" or tostring(limit)
+            for i = 1, #DEPTH_OPTIONS do
+                if DEPTH_OPTIONS[i].value == limit then
+                    label = DEPTH_OPTIONS[i].shortLabel
+                    break
+                end
+            end
+            return "Depth: " .. label, (ui:GetNormalizedScanMode() ~= "FAST")
+        end,
+        onSelect = function(ui, val)
+            local n = math.floor(tonumber(val) or 0)
+            if n < 0 then
+                n = 0
+            end
+            SetOption("detailLimit", n)
+            ui:UpdateFilterButton("detailLimit")
+        end,
+    },
+}
+
+function UI:UpdateFilterButton(id, profile)
+    local def = FILTER_DEFS[id]
+    if not def then
         return
     end
-    local currentKey = GetOption("slotFilter") or "ALL"
-    local options = (NS.Char and NS.Char.GetSlotFilterOptions and NS.Char:GetSlotFilterOptions())
-        or { { key = "ALL", label = "All Slots" } }
-    local label = "All Slots"
-    for _, opt in ipairs(options) do
-        if opt.key == currentKey then
-            label = opt.label
-            break
-        end
-    end
-    SafeCall(self.slotButton, "SetText", "Slot: " .. label)
-end
-
-function UI:UpdateQualityButton()
-    if not self.qualityButton then
+    local btn = self[def.buttonKey]
+    if not btn then
         return
     end
-    local current = tonumber(GetOption("minQuality")) or 2
-    local chosen = QUALITY_OPTIONS[1]
-    for _, opt in ipairs(QUALITY_OPTIONS) do
-        if opt.value == current then
-            chosen = opt
-            break
+    if not profile and id == "specLine" then
+        profile = select(3, self:GetFLBAndProfile())
+    end
+    local text, enabled = def.getTextAndState(self, profile)
+    SafeCall(btn, "SetText", text)
+    SetEnabledSafe(btn, enabled)
+    if btn.arrowTex then
+        SafeCall(btn.arrowTex, "SetAlpha", enabled and 1.0 or 0.4)
+    end
+end
+
+function UI:UpdateAllFilterButtons(profile)
+    if not profile then
+        profile = select(3, self:GetFLBAndProfile())
+    end
+    for i = 1, #FILTER_ORDER do
+        self:UpdateFilterButton(FILTER_ORDER[i], profile)
+    end
+end
+
+function UI:SelectFilterValue(id, value)
+    local def = FILTER_DEFS[id]
+    if not def then
+        return false
+    end
+    local profile = select(3, self:GetFLBAndProfile())
+    def.onSelect(self, value, profile)
+    self:CloseDropdownMenu()
+    return true
+end
+
+function UI:OpenFilterDropdown(id, anchorBtn)
+    local def = FILTER_DEFS[id]
+    if not def then
+        return false
+    end
+    local profile = select(3, self:GetFLBAndProfile())
+    local items = def.getItems(self, profile)
+    if #items == 0 then
+        return false
+    end
+    local current = def.getValue(self, profile)
+    return self:OpenDropdownMenu(anchorBtn or self[def.buttonKey], items, current, function(val)
+        UI:SelectFilterValue(id, val)
+    end, def.columns)
+end
+
+function UI:OpenPresetsDropdown(anchorBtn)
+    if type(NS.GetFilterPresets) ~= "function" then
+        return false
+    end
+    local presets = NS.GetFilterPresets()
+    if type(presets) ~= "table" or #presets == 0 then
+        return false
+    end
+    local items = {}
+    for i = 1, #presets do
+        local p = presets[i]
+        items[#items + 1] = {
+            value = p.key,
+            label = p.label or p.key,
+        }
+    end
+    return self:OpenDropdownMenu(anchorBtn or self.presetsButton, items, nil, function(val)
+        if type(NS.ApplyFilterPreset) == "function" then
+            local ok, applied = NS.ApplyFilterPreset(val)
+            if ok then
+                UI:SyncControlsFromOptions()
+                UI:RefreshResults()
+                UI:SetStatus("Applied preset: " .. tostring((applied and applied.label) or val))
+            end
         end
-    end
-    SafeCall(self.qualityButton, "SetText", "Min: |c" .. chosen.hex .. chosen.label .. "|r")
-end
-
-function UI:UpdateLookAheadButton()
-    if not self.lookAheadButton then
-        return
-    end
-    local val = tonumber(GetOption("lookAheadLevels")) or 0
-    SafeCall(self.lookAheadButton, "SetText", string.format("Ahead: +%d lvls", val))
-end
-
-function UI:GetNormalizedScanMode()
-    return NS.NormalizeScanMode({
-        scanMode = GetOption("scanMode"),
-        exactBuyoutsOnly = GetOption("exactBuyoutsOnly"),
-        fastScan = GetOption("fastScan"),
-    })
-end
-
-function UI:UpdateScanModeButton()
-    if not self.scanModeButton then
-        return
-    end
-    local mode = self:GetNormalizedScanMode()
-    local chosen = SCAN_MODE_OPTIONS[1]
-    for _, opt in ipairs(SCAN_MODE_OPTIONS) do
-        if opt.value == mode then
-            chosen = opt
-            break
-        end
-    end
-    SafeCall(self.scanModeButton, "SetText", "Mode: " .. chosen.shortLabel)
-end
-
-function UI:UpdateDepthButton()
-    if not self.depthButton then
-        return
-    end
-    local limit = tonumber(GetOption("detailLimit")) or 0
-    local label = (limit <= 0) and "All" or tostring(limit)
-    for _, opt in ipairs(DEPTH_OPTIONS) do
-        if opt.value == limit then
-            label = opt.shortLabel
-            break
-        end
-    end
-    SafeCall(self.depthButton, "SetText", "Depth: " .. label)
-    local isFast = (self:GetNormalizedScanMode() == "FAST")
-    SetEnabledSafe(self.depthButton, not isFast)
-    if self.depthButton.arrowTex then
-        SafeCall(self.depthButton.arrowTex, "SetAlpha", isFast and 0.4 or 1.0)
-    end
+    end, 1)
 end
 
 function UI:UpdateSortButtons()
@@ -560,7 +902,8 @@ function UI:UpdateSortButtons()
         return
     end
     local activeMode = GetOption("sortMode") or "PRICE"
-    for _, info in ipairs(self.sortButtons) do
+    for i = 1, #self.sortButtons do
+        local info = self.sortButtons[i]
         local isActive = (info.mode == activeMode)
         if isActive then
             SafeCall(info.button, "SetText", "|cffffd100" .. info.label .. "|r")
@@ -578,7 +921,6 @@ function UI:UpdateLevelInputs(profile)
     if self.autoLevelCheck then
         SafeCall(self.autoLevelCheck, "SetChecked", autoLevel)
     end
-
     local minLvl, maxLvl
     if autoLevel then
         local playerLevel = (profile and profile.level) or (UnitLevel and UnitLevel("player")) or 60
@@ -587,7 +929,6 @@ function UI:UpdateLevelInputs(profile)
         minLvl = tonumber(GetOption("manualMinLevel")) or 1
         maxLvl = tonumber(GetOption("manualMaxLevel")) or 60
     end
-
     if self.minLevelEdit then
         SafeCall(self.minLevelEdit, "SetText", tostring(minLvl))
         SetEnabledSafe(self.minLevelEdit, not autoLevel)
@@ -599,8 +940,8 @@ function UI:UpdateLevelInputs(profile)
 end
 
 function UI:UpdateActionButtons()
-    local ahOpen = IsAuctionHouseOpen()
-    local scanning = (NS.Scanner and NS.Scanner.IsScanning and NS.Scanner:IsScanning()) and true or false
+    local ahOpen = self:IsAuctionHouseOpen()
+    local scanning = (NS.Session and NS.Session.IsScanning and NS.Session:IsScanning()) and true or false
     local flb = select(1, self:GetFLBAndProfile())
     local canScan = ahOpen and (not scanning) and (flb ~= nil)
 
@@ -616,6 +957,15 @@ function UI:UpdateActionButtons()
         end
     end
 
+    if self.exportAuctionatorButton then
+        if IsAuctionatorAvailable() then
+            SafeCall(self.exportAuctionatorButton, "Show")
+            SetEnabledSafe(self.exportAuctionatorButton, #(self.results or {}) > 0)
+        else
+            SafeCall(self.exportAuctionatorButton, "Hide")
+        end
+    end
+
     if not ahOpen and not scanning then
         self:SetStatus("Open the Auction House to scan")
     elseif (not flb) and not scanning then
@@ -628,7 +978,7 @@ end
 function UI:SyncControlsFromOptions()
     local _, _, profile = self:GetFLBAndProfile()
     self:UpdateHeaderAndBanner()
-    self:UpdateSpecButton(profile)
+    self:UpdateAllFilterButtons(profile)
 
     if self.maxGoldEdit then
         SafeCall(self.maxGoldEdit, "SetText", tostring(tonumber(GetOption("maxGold")) or 0))
@@ -645,15 +995,23 @@ function UI:SyncControlsFromOptions()
     if self.dedupeCheck then
         SafeCall(self.dedupeCheck, "SetChecked", GetOption("dedupeByItem") ~= false)
     end
+    if self.canAffordCheck then
+        SafeCall(self.canAffordCheck, "SetChecked", GetOption("canAffordOnly") == true)
+    end
+    if self.multiSpecCheck then
+        SafeCall(self.multiSpecCheck, "SetChecked", GetOption("multiSpec") == true)
+    end
 
     self:UpdateLevelInputs(profile)
-    self:UpdateLookAheadButton()
-    self:UpdateQualityButton()
-    self:UpdateSlotButton()
-    self:UpdateScanModeButton()
-    self:UpdateDepthButton()
     self:UpdateSortButtons()
+    self:UpdateInfoStrip()
     self:UpdateActionButtons()
+end
+
+function UI:SetSortMode(mode)
+    SetOption("sortMode", mode)
+    self:UpdateSortButtons()
+    self:RefreshResults()
 end
 
 -- ============================================================================
@@ -680,10 +1038,8 @@ function UI:EnsureDropdownMenu()
                 SafeCall(self, "SetPropagateKeyboardInput", false)
             end
             UI:CloseDropdownMenu()
-        else
-            if not inCombat then
-                SafeCall(self, "SetPropagateKeyboardInput", true)
-            end
+        elseif not inCombat then
+            SafeCall(self, "SetPropagateKeyboardInput", true)
         end
     end)
     SafeCall(catcher, "Hide")
@@ -836,12 +1192,10 @@ function UI:OpenDropdownMenu(anchorBtn, items, selectedValue, onSelect, numColum
             else
                 SafeCall(btn.label, "SetText", "  |c" .. item.hex .. text .. "|r")
             end
+        elseif isSelected then
+            SafeCall(btn.label, "SetText", "|cffffd100> " .. text .. "|r")
         else
-            if isSelected then
-                SafeCall(btn.label, "SetText", "|cffffd100> " .. text .. "|r")
-            else
-                SafeCall(btn.label, "SetText", "  " .. text)
-            end
+            SafeCall(btn.label, "SetText", "  " .. text)
         end
 
         if btn.selectedTex then
@@ -851,7 +1205,6 @@ function UI:OpenDropdownMenu(anchorBtn, items, selectedValue, onSelect, numColum
                 SafeCall(btn.selectedTex, "Hide")
             end
         end
-
         SafeCall(btn, "Show")
     end
 
@@ -878,210 +1231,6 @@ function UI:OpenDropdownMenu(anchorBtn, items, selectedValue, onSelect, numColum
 end
 
 -- ============================================================================
--- Filter Interactions
--- ============================================================================
-
-function UI:SelectSpecLine(specIdx)
-    local _, _, profile = self:GetFLBAndProfile()
-    local lines = profile and profile.specLines
-    local idx = tonumber(specIdx) or 1
-    if lines and #lines > 0 then
-        if idx < 1 or idx > #lines then
-            idx = 1
-        end
-    else
-        idx = 1
-    end
-    SetOption("specLine", idx)
-    self:UpdateSpecButton(profile)
-    self:CloseDropdownMenu()
-    self:RefreshResults()
-end
-
-function UI:OpenSpecDropdown(anchorBtn)
-    local _, _, profile = self:GetFLBAndProfile()
-    local lines = profile and profile.specLines
-    if not lines or #lines <= 1 then
-        return false
-    end
-    local items = {}
-    for i, line in ipairs(lines) do
-        local label = (line and (line.label or line.spec)) or ("Spec " .. i)
-        if line and line.setup and line.setup ~= "" and not string.find(label, line.setup, 1, true) then
-            label = label .. " (" .. line.setup .. ")"
-        end
-        local tag = (i == 1) and "Main: " or ("Off " .. (i - 1) .. ": ")
-        table.insert(items, { value = i, label = tag .. label })
-    end
-    local current = tonumber(GetOption("specLine")) or 1
-    return self:OpenDropdownMenu(anchorBtn or self.specButton, items, current, function(val)
-        UI:SelectSpecLine(val)
-    end, 1)
-end
-
-function UI:CycleSpecLine(step)
-    local _, _, profile = self:GetFLBAndProfile()
-    local lines = profile and profile.specLines
-    if not lines or #lines <= 1 then
-        return
-    end
-    local current = tonumber(GetOption("specLine")) or 1
-    local nextIdx = ((current - 1 + (step or 1)) % #lines) + 1
-    self:SelectSpecLine(nextIdx)
-end
-
-function UI:SelectLookAhead(value)
-    local val = tonumber(value) or 0
-    if val < 0 then
-        val = 0
-    end
-    SetOption("lookAheadLevels", val)
-    local _, _, profile = self:GetFLBAndProfile()
-    self:UpdateLookAheadButton()
-    self:UpdateLevelInputs(profile)
-    self:CloseDropdownMenu()
-    self:RefreshResults()
-end
-
-function UI:OpenLookAheadDropdown(anchorBtn)
-    local items = {}
-    for _, step in ipairs(LOOKAHEAD_STEPS) do
-        local label = (step == 0) and "+0 lvls (Current)" or string.format("+%d lvls", step)
-        table.insert(items, { value = step, label = label })
-    end
-    local current = tonumber(GetOption("lookAheadLevels")) or 0
-    return self:OpenDropdownMenu(anchorBtn or self.lookAheadButton, items, current, function(val)
-        UI:SelectLookAhead(val)
-    end, 1)
-end
-
-function UI:CycleLookAhead(step)
-    local current = tonumber(GetOption("lookAheadLevels")) or 0
-    local idx = 1
-    for i, v in ipairs(LOOKAHEAD_STEPS) do
-        if v == current then
-            idx = i
-            break
-        end
-    end
-    local nextIdx = ((idx - 1 + (step or 1)) % #LOOKAHEAD_STEPS) + 1
-    self:SelectLookAhead(LOOKAHEAD_STEPS[nextIdx])
-end
-
-function UI:SelectQuality(value)
-    local val = tonumber(value) or 2
-    SetOption("minQuality", val)
-    self:UpdateQualityButton()
-    self:CloseDropdownMenu()
-    self:RefreshResults()
-end
-
-function UI:OpenQualityDropdown(anchorBtn)
-    local items = {}
-    for _, opt in ipairs(QUALITY_OPTIONS) do
-        table.insert(items, { value = opt.value, label = opt.label, hex = opt.hex })
-    end
-    local current = tonumber(GetOption("minQuality")) or 2
-    return self:OpenDropdownMenu(anchorBtn or self.qualityButton, items, current, function(val)
-        UI:SelectQuality(val)
-    end, 1)
-end
-
-function UI:CycleQuality(step)
-    local current = tonumber(GetOption("minQuality")) or 2
-    local idx = 1
-    for i, opt in ipairs(QUALITY_OPTIONS) do
-        if opt.value == current then
-            idx = i
-            break
-        end
-    end
-    local nextIdx = ((idx - 1 + (step or 1)) % #QUALITY_OPTIONS) + 1
-    self:SelectQuality(QUALITY_OPTIONS[nextIdx].value)
-end
-
-function UI:SelectSlotFilter(key)
-    SetOption("slotFilter", key or "ALL")
-    self:UpdateSlotButton()
-    self:CloseDropdownMenu()
-    self:RefreshResults()
-end
-
-function UI:OpenSlotDropdown(anchorBtn)
-    local options = (NS.Char and NS.Char.GetSlotFilterOptions and NS.Char:GetSlotFilterOptions())
-        or { { key = "ALL", label = "All Slots" } }
-    local items = {}
-    for _, opt in ipairs(options) do
-        table.insert(items, { value = opt.key, label = opt.label })
-    end
-    local current = GetOption("slotFilter") or "ALL"
-    return self:OpenDropdownMenu(anchorBtn or self.slotButton, items, current, function(val)
-        UI:SelectSlotFilter(val)
-    end, 2)
-end
-
-function UI:CycleSlotFilter(step)
-    local options = (NS.Char and NS.Char.GetSlotFilterOptions and NS.Char:GetSlotFilterOptions())
-        or { { key = "ALL", label = "All Slots" } }
-    if #options <= 1 then
-        return
-    end
-    local current = GetOption("slotFilter") or "ALL"
-    local idx = 1
-    for i, opt in ipairs(options) do
-        if opt.key == current then
-            idx = i
-            break
-        end
-    end
-    local nextIdx = ((idx - 1 + (step or 1)) % #options) + 1
-    self:SelectSlotFilter(options[nextIdx].key)
-end
-
-function UI:SelectScanMode(mode)
-    local normalized = NS.NormalizeScanMode(mode)
-    SetOption("scanMode", normalized)
-    SetOption("fastScan", normalized == "FAST")
-    SetOption("exactBuyoutsOnly", normalized == "EXACT")
-    self:UpdateScanModeButton()
-    self:UpdateDepthButton()
-    self:CloseDropdownMenu()
-end
-
-function UI:OpenScanModeDropdown(anchorBtn)
-    local current = self:GetNormalizedScanMode()
-    return self:OpenDropdownMenu(anchorBtn or self.scanModeButton, SCAN_MODE_OPTIONS, current, function(val)
-        UI:SelectScanMode(val)
-    end, 1)
-end
-
-function UI:SelectDetailLimit(limit)
-    local val = math.floor(tonumber(limit) or 0)
-    if val < 0 then
-        val = 0
-    end
-    SetOption("detailLimit", val)
-    self:UpdateDepthButton()
-    self:CloseDropdownMenu()
-end
-
-function UI:OpenDepthDropdown(anchorBtn)
-    if self:GetNormalizedScanMode() == "FAST" then
-        return false
-    end
-    local current = tonumber(GetOption("detailLimit")) or 0
-    return self:OpenDropdownMenu(anchorBtn or self.depthButton, DEPTH_OPTIONS, current, function(val)
-        UI:SelectDetailLimit(val)
-    end, 1)
-end
-
-function UI:SetSortMode(mode)
-    SetOption("sortMode", mode)
-    self:UpdateSortButtons()
-    self:RefreshResults()
-end
-
--- ============================================================================
 -- Scan & Evaluation Pipeline
 -- ============================================================================
 
@@ -1096,85 +1245,11 @@ function UI:BuildEvalOptions()
     return NS.ResolveEvalOptions()
 end
 
-function UI:FormatLiveScanStatus()
-    local count = #(self.results or {})
-    if self.lastScanProgressText and self.lastScanProgressText ~= "" then
-        return string.format("%d upgrades found - %s", count, self.lastScanProgressText)
-    end
-    return string.format("%d upgrades found (scanning...)", count)
-end
-
-function UI:OnScanProgress(statusText, current, total)
-    local msg = statusText or "Scanning..."
-    if total and total > 0 then
-        msg = string.format("%s (%d/%d)", msg, current or 0, total)
-    elseif current and current > 0 then
-        msg = string.format("%s (%d)", msg, current)
-    end
-    self.lastScanProgressText = msg
-    if self.hasDeliveredFirstPartial then
-        self:SetStatus(self:FormatLiveScanStatus())
-    else
-        self:SetStatus(msg)
-    end
-end
-
-function UI:ApplyPartialRefresh()
-    self:RefreshResults()
-    local scanning = (NS.Scanner and NS.Scanner.IsScanning and NS.Scanner:IsScanning()) and true or false
-    if scanning then
-        self:SetStatus(self:FormatLiveScanStatus())
-    end
-end
-
-function UI:OnScanPartial(rawListings)
-    self.rawListings = rawListings or {}
-    if not self.hasDeliveredFirstPartial then
-        self.hasDeliveredFirstPartial = true
-        self.pendingPartialRefresh = false
-        self:ApplyPartialRefresh()
-        return
-    end
-
-    if self.pendingPartialRefresh then
-        return
-    end
-    self.pendingPartialRefresh = true
-    local sessionId = self.scanSessionId
-    if C_Timer and type(C_Timer.After) == "function" then
-        C_Timer.After(0.15, function()
-            if UI.scanSessionId ~= sessionId then
-                return
-            end
-            UI.pendingPartialRefresh = false
-            UI:ApplyPartialRefresh()
-        end)
-    else
-        self.pendingPartialRefresh = false
-        self:ApplyPartialRefresh()
-    end
-end
-
-function UI:OnScanComplete(rawListings, aborted)
-    self.scanSessionId = self.scanSessionId + 1
-    self.hasDeliveredFirstPartial = false
-    self.pendingPartialRefresh = false
-    self.lastScanProgressText = nil
-    self.rawListings = rawListings or {}
-    self.selectedRow = nil
-    self:UpdateActionButtons()
-    self:RefreshResults()
-    if aborted then
-        local count = #(self.results or {})
-        self:SetStatus(string.format("Scan cancelled (%d upgrades from %d listings)", count, #self.rawListings))
-    end
-end
-
 function UI:StartScan()
     if not self.initialized then
         self:Init()
     end
-    if not IsAuctionHouseOpen() then
+    if not self:IsAuctionHouseOpen() then
         self:SetStatus("Open the Auction House to scan")
         return false, "Auction House is closed"
     end
@@ -1188,10 +1263,8 @@ function UI:StartScan()
         self:SetStatus("Session module not loaded.")
         return false, "Session unavailable"
     end
-
     self:CloseDropdownMenu()
-    local opts = self:BuildScanOptions()
-    local started, errMsg = NS.Session:StartBrowseScan(opts)
+    local started, errMsg = NS.Session:StartBrowseScan(self:BuildScanOptions())
     self:UpdateActionButtons()
     return started, errMsg
 end
@@ -1200,7 +1273,7 @@ function UI:StartWishListScan()
     if not self.initialized then
         self:Init()
     end
-    if not IsAuctionHouseOpen() then
+    if not self:IsAuctionHouseOpen() then
         self:SetStatus("Open the Auction House to scan")
         return false, "Auction House is closed"
     end
@@ -1214,10 +1287,8 @@ function UI:StartWishListScan()
         self:SetStatus("Session module not loaded.")
         return false, "Session unavailable"
     end
-
     self:CloseDropdownMenu()
-    local opts = self:BuildScanOptions()
-    local started, errMsg = NS.Session:StartWishListScan(opts)
+    local started, errMsg = NS.Session:StartWishListScan(self:BuildScanOptions())
     self:UpdateActionButtons()
     return started, errMsg
 end
@@ -1226,24 +1297,21 @@ function UI:RefreshResults()
     if not self.initialized then
         self:Init()
     end
-
     self:UpdateHeaderAndBanner()
-
     if NS.Session and type(NS.Session.RefreshResults) == "function" then
         if self.rawListings ~= NS.Session:GetRawListings() and type(NS.Session.SetRawListings) == "function" then
             NS.Session:SetRawListings(self.rawListings or {})
         end
-        local opts = self:BuildEvalOptions()
-        NS.Session:RefreshResults(opts)
+        NS.Session:RefreshResults(self:BuildEvalOptions())
         return
     end
-
+    self:UpdateInfoStrip()
     self:RenderResults()
     self:UpdateFooter()
 end
 
 -- ============================================================================
--- Row Pooling, Rendering, Tooltips, Selection & Safe Buying
+-- Rich Tooltips, Row Interactions & Safe Buying
 -- ============================================================================
 
 function UI:ShowRowTooltip(rowFrame)
@@ -1263,12 +1331,9 @@ function UI:ShowRowTooltip(rowFrame)
     SafeCall(GameTooltip, "AddLine", " ")
 
     local gainVal = tonumber(row.gain) or 0
-    local gainLabel
-    if row.pctGain and row.pctGain > 0 then
-        gainLabel = string.format("+%.2f (%.1f%%)", gainVal, row.pctGain)
-    else
-        gainLabel = string.format("+%.2f", gainVal)
-    end
+    local gainLabel = (row.pctGain and row.pctGain > 0)
+        and string.format("+%.2f (%.1f%%)", gainVal, row.pctGain)
+        or string.format("+%.2f", gainVal)
     if row.isLater then
         local lvlNote = row.reqLevel and ("Lv " .. tostring(row.reqLevel)) or "Later"
         SafeCall(GameTooltip, "AddDoubleLine", "Upgrade Gain (Look-Ahead):", gainLabel .. " (" .. lvlNote .. ")", 0.2, 0.8, 1.0, 0.2, 0.8, 1.0)
@@ -1284,23 +1349,94 @@ function UI:ShowRowTooltip(rowFrame)
     end
     SafeCall(GameTooltip, "AddDoubleLine", "Buyout:", buyoutStr, 1.0, 0.82, 0.0, 1.0, 1.0, 1.0)
 
+    -- Equipped comparison
+    if row.isEmptySlot then
+        SafeCall(GameTooltip, "AddDoubleLine", "Currently Equipped:", "Empty Slot", 0.75, 0.75, 0.75, 0.4, 1.0, 0.4)
+    elseif row.equippedLink then
+        local eqLabel = row.equippedLink
+        if type(row.equippedScore) == "number" then
+            eqLabel = eqLabel .. string.format(" (score %.1f)", row.equippedScore)
+        end
+        SafeCall(GameTooltip, "AddDoubleLine", "Currently Equipped:", eqLabel, 0.75, 0.75, 0.75, 1.0, 1.0, 1.0)
+    end
+
+    -- Market & Session Price Delta
+    if type(row.marketPriceCopper) == "number" and row.marketPriceCopper > 0 then
+        local pct = tonumber(row.marketDeltaPct) or 0
+        local ageStr = (type(row.marketAgeDays) == "number") and string.format(" (%dd old)", row.marketAgeDays) or ""
+        local colorR, colorG, colorB = (pct <= 0) and 0.3 or 1.0, (pct <= 0) and 1.0 or 0.45, 0.3
+        SafeCall(
+            GameTooltip,
+            "AddDoubleLine",
+            "vs Market:",
+            string.format("%s (%+d%%)%s", FormatCopper(row.marketPriceCopper), pct, ageStr),
+            0.7, 0.9, 1.0, colorR, colorG, colorB
+        )
+    end
+    if type(row.prevPriceCopper) == "number" and type(row.priceDeltaCopper) == "number" then
+        local sign = row.priceDeltaCopper < 0 and "-" or (row.priceDeltaCopper > 0 and "+" or "")
+        local deltaText = (row.priceDeltaCopper == 0)
+            and "unchanged"
+            or (sign .. FormatCopper(math.abs(row.priceDeltaCopper)))
+        SafeCall(GameTooltip, "AddDoubleLine", "Last Scan:", FormatCopper(row.prevPriceCopper) .. " (" .. deltaText .. ")", 0.75, 0.75, 0.75, 0.9, 0.9, 0.9)
+    end
+
+    -- Multi-spec breakdown
+    if type(row.specGains) == "table" and #row.specGains > 0 then
+        SafeCall(GameTooltip, "AddLine", "Spec Gains:", 0.85, 0.85, 1.0)
+        for i = 1, #row.specGains do
+            local sg = row.specGains[i]
+            if sg and type(sg.gain) == "number" then
+                local star = (row.bestSlotSpecs and row.bestSlotSpecs[sg.index]) and " *" or ""
+                SafeCall(
+                    GameTooltip,
+                    "AddDoubleLine",
+                    "  " .. tostring(sg.label or ("Spec " .. i)) .. star,
+                    string.format("%+.2f", sg.gain),
+                    0.8, 0.8, 0.8,
+                    sg.gain > 0 and 0.2 or 0.7, sg.gain > 0 and 1.0 or 0.7, sg.gain > 0 and 0.2 or 0.7
+                )
+            end
+        end
+    end
+
+    -- Wish List metadata
+    if row.isWishList then
+        local wlLine = "* Wish List"
+        if row.wishListName and row.wishListName ~= "" then
+            wlLine = wlLine .. ": " .. row.wishListName
+        end
+        if row.wishListAccount then
+            wlLine = wlLine .. " [Account]"
+        end
+        if row.wishListBy and row.wishListBy ~= "" then
+            wlLine = wlLine .. " (added by " .. row.wishListBy .. ")"
+        end
+        SafeCall(GameTooltip, "AddLine", wlLine, 1.0, 0.82, 0.0)
+    end
+
+    -- Vendor warning (rep-safe) & alternative sources
+    if row.vendorPrice and row.buyoutCopper and row.vendorPrice < row.buyoutCopper and not row.vendorRepBlocked then
+        SafeCall(GameTooltip, "AddLine", "! Vendor sells cheaper: " .. FormatCopper(row.vendorPrice), 1.0, 0.5, 0.0)
+    elseif row.vendorRepBlocked and row.vendorRepText then
+        SafeCall(GameTooltip, "AddLine", "Vendor gated: " .. row.vendorRepText, 0.7, 0.7, 0.7)
+    end
+
+    if type(row.sourceAlternatives) == "table" and #row.sourceAlternatives > 0 then
+        local shown = 0
+        for i = 1, #row.sourceAlternatives do
+            local alt = row.sourceAlternatives[i]
+            if alt and alt.text and alt.kind ~= "vendor" and shown < 3 then
+                SafeCall(GameTooltip, "AddLine", "Also from " .. tostring(alt.kind) .. ": " .. alt.text, 0.75, 0.85, 0.95)
+                shown = shown + 1
+            end
+        end
+    end
+
     if row.isEstimate then
         SafeCall(GameTooltip, "AddLine", "Click row to fetch exact buyout & auction ID.", 0.7, 0.85, 1.0)
     end
-    if row.isWishList then
-        SafeCall(GameTooltip, "AddLine", "* On your Forever Leveling BiS Wish List", 1.0, 0.82, 0.0)
-    end
-    if row.vendorPrice and row.buyoutCopper and row.vendorPrice < row.buyoutCopper then
-        SafeCall(
-            GameTooltip,
-            "AddLine",
-            "! Vendor sells cheaper: " .. FormatCopper(row.vendorPrice),
-            1.0,
-            0.5,
-            0.0
-        )
-    end
-
+    SafeCall(GameTooltip, "AddLine", "Shift-click: Link | Ctrl-click: DressUp | Right-click: Ignore", 0.55, 0.55, 0.60)
     SafeCall(GameTooltip, "Show")
 end
 
@@ -1318,7 +1454,7 @@ function UI:ResolveEstimatedRow(row)
 
     local evalOpts = self:BuildEvalOptions()
     local started, errMsg = NS.PurchaseFlow:ResolveRow(row, {
-        isAuctionHouseOpen = IsAuctionHouseOpen(),
+        isAuctionHouseOpen = self:IsAuctionHouseOpen(),
         maxBudgetCopper = evalOpts and evalOpts.maxBudgetCopper or 0,
         onResult = function(outcome)
             UI.fetchingDetails = false
@@ -1343,6 +1479,36 @@ function UI:ResolveEstimatedRow(row)
     end
 end
 
+function UI:HandleRowClick(row, button)
+    if not row then
+        return
+    end
+    local shiftDown = (type(IsShiftKeyDown) == "function" and IsShiftKeyDown()) and true or false
+    local ctrlDown = (type(IsControlKeyDown) == "function" and IsControlKeyDown()) and true or false
+
+    if button == "RightButton" then
+        if type(NS.IgnoreItem) == "function" then
+            local key = row.itemKey or row.itemLink or row.itemID
+            NS.IgnoreItem(key, shiftDown)
+            local modeLabel = shiftDown and "Snoozed for session" or "Ignored"
+            self:RefreshResults()
+            self:SetStatus(string.format("%s: %s (type /fau clearignore to undo)", modeLabel, tostring(row.name or "item")))
+        end
+        return
+    end
+
+    if shiftDown and row.itemLink and type(ChatEdit_InsertLink) == "function" then
+        ChatEdit_InsertLink(row.itemLink)
+        return
+    end
+    if ctrlDown and row.itemLink and type(DressUpItemLink) == "function" then
+        DressUpItemLink(row.itemLink)
+        return
+    end
+
+    self:SelectRow(row)
+end
+
 function UI:SelectRow(row)
     self.selectedRow = row
     if NS.Session and type(NS.Session.SetSelectedRow) == "function" then
@@ -1358,7 +1524,7 @@ function UI:SelectRow(row)
     end
 
     local scanning = (NS.Session and NS.Session.IsScanning and NS.Session:IsScanning()) and true or false
-    if IsAuctionHouseOpen() and not scanning then
+    if self:IsAuctionHouseOpen() and not scanning then
         if row.isEstimate or not row.auctionID then
             self:ResolveEstimatedRow(row)
         elseif NS.PurchaseFlow and type(NS.PurchaseFlow.FocusInAuctionHouse) == "function" then
@@ -1376,7 +1542,7 @@ function UI:RequestBuy(row)
     local displayName = target and (target.itemLink or ColorizeQuality(target.name or ("Item #" .. tostring(target.itemID or "?")), target.quality)) or nil
     local priceText = (target and target.buyoutCopper) and FormatCopper(target.buyoutCopper) or nil
     local shown = NS.PurchaseFlow:RequestBuy(target, {
-        isAuctionHouseOpen = IsAuctionHouseOpen(),
+        isAuctionHouseOpen = self:IsAuctionHouseOpen(),
         displayName = displayName,
         priceText = priceText,
         onNeedResolve = function(r)
@@ -1405,16 +1571,12 @@ function UI:AcquireRow(index)
     rowFrame = CreateFrame("Button", nil, self.scrollChild)
     SafeCall(rowFrame, "SetSize", ROW_WIDTH, ROW_HEIGHT)
     SafeCall(rowFrame, "SetPoint", "TOPLEFT", self.scrollChild, "TOPLEFT", 0, -((index - 1) * ROW_HEIGHT))
-    SafeCall(rowFrame, "RegisterForClicks", "LeftButtonUp")
+    SafeCall(rowFrame, "RegisterForClicks", "LeftButtonUp", "RightButtonUp")
 
     if type(rowFrame.CreateTexture) == "function" then
         local bg = rowFrame:CreateTexture(nil, "BACKGROUND")
         SafeCall(bg, "SetAllPoints", rowFrame)
-        if index % 2 == 0 then
-            SafeCall(bg, "SetColorTexture", 1, 1, 1, 0.04)
-        else
-            SafeCall(bg, "SetColorTexture", 0, 0, 0, 0.0)
-        end
+        SafeCall(bg, "SetColorTexture", (index % 2 == 0) and 1 or 0, (index % 2 == 0) and 1 or 0, (index % 2 == 0) and 1 or 0, (index % 2 == 0) and 0.04 or 0.0)
         rowFrame.bg = bg
 
         local selectedTex = rowFrame:CreateTexture(nil, "BORDER")
@@ -1436,35 +1598,40 @@ function UI:AcquireRow(index)
     end
 
     local nameText = CreateLabel(rowFrame, "GameFontHighlightSmall", "", "LEFT")
-    SafeCall(nameText, "SetPoint", "LEFT", rowFrame, "LEFT", 26, 0)
-    SafeCall(nameText, "SetWidth", 178)
+    SafeCall(nameText, "SetPoint", "LEFT", rowFrame, "LEFT", 25, 0)
+    SafeCall(nameText, "SetWidth", 146)
     SafeCall(nameText, "SetWordWrap", false)
     rowFrame.nameText = nameText
 
+    local levelText = CreateLabel(rowFrame, "GameFontHighlightSmall", "", "CENTER")
+    SafeCall(levelText, "SetPoint", "LEFT", rowFrame, "LEFT", 174, 0)
+    SafeCall(levelText, "SetWidth", 26)
+    rowFrame.levelText = levelText
+
     local slotText = CreateLabel(rowFrame, "GameFontHighlightSmall", "", "LEFT")
-    SafeCall(slotText, "SetPoint", "LEFT", rowFrame, "LEFT", 208, 0)
-    SafeCall(slotText, "SetWidth", 68)
+    SafeCall(slotText, "SetPoint", "LEFT", rowFrame, "LEFT", 203, 0)
+    SafeCall(slotText, "SetWidth", 62)
     SafeCall(slotText, "SetWordWrap", false)
     rowFrame.slotText = slotText
 
     local gainText = CreateLabel(rowFrame, "GameFontHighlightSmall", "", "RIGHT")
-    SafeCall(gainText, "SetPoint", "LEFT", rowFrame, "LEFT", 280, 0)
-    SafeCall(gainText, "SetWidth", 58)
+    SafeCall(gainText, "SetPoint", "LEFT", rowFrame, "LEFT", 268, 0)
+    SafeCall(gainText, "SetWidth", 54)
     rowFrame.gainText = gainText
 
     local buyoutText = CreateLabel(rowFrame, "GameFontHighlightSmall", "", "RIGHT")
-    SafeCall(buyoutText, "SetPoint", "LEFT", rowFrame, "LEFT", 342, 0)
-    SafeCall(buyoutText, "SetWidth", 86)
+    SafeCall(buyoutText, "SetPoint", "LEFT", rowFrame, "LEFT", 325, 0)
+    SafeCall(buyoutText, "SetWidth", 82)
     rowFrame.buyoutText = buyoutText
 
     local cpgText = CreateLabel(rowFrame, "GameFontHighlightSmall", "", "RIGHT")
-    SafeCall(cpgText, "SetPoint", "LEFT", rowFrame, "LEFT", 432, 0)
-    SafeCall(cpgText, "SetWidth", 54)
+    SafeCall(cpgText, "SetPoint", "LEFT", rowFrame, "LEFT", 410, 0)
+    SafeCall(cpgText, "SetWidth", 52)
     rowFrame.cpgText = cpgText
 
     local badgeText = CreateLabel(rowFrame, "GameFontHighlightSmall", "", "CENTER")
-    SafeCall(badgeText, "SetPoint", "LEFT", rowFrame, "LEFT", 488, 0)
-    SafeCall(badgeText, "SetWidth", 26)
+    SafeCall(badgeText, "SetPoint", "LEFT", rowFrame, "LEFT", 465, 0)
+    SafeCall(badgeText, "SetWidth", 48)
     rowFrame.badgeText = badgeText
 
     SafeCall(rowFrame, "SetScript", "OnEnter", function(self)
@@ -1475,9 +1642,9 @@ function UI:AcquireRow(index)
             SafeCall(GameTooltip, "Hide")
         end
     end)
-    SafeCall(rowFrame, "SetScript", "OnClick", function(self)
+    SafeCall(rowFrame, "SetScript", "OnClick", function(self, button)
         if self.rowData then
-            UI:SelectRow(self.rowData)
+            UI:HandleRowClick(self.rowData, button)
         end
     end)
 
@@ -1502,8 +1669,8 @@ function UI:UpdateFooter()
     if not self.selectedText or not self.buyButton then
         return
     end
-    local ahOpen = IsAuctionHouseOpen()
-    local scanning = (NS.Scanner and NS.Scanner.IsScanning and NS.Scanner:IsScanning()) and true or false
+    local ahOpen = self:IsAuctionHouseOpen()
+    local scanning = (NS.Session and NS.Session.IsScanning and NS.Session:IsScanning()) and true or false
     local row = self.selectedRow
 
     if not row then
@@ -1540,21 +1707,41 @@ function UI:RenderResults()
         return
     end
 
-    local results = self.results or {}
-    local count = #results
+    local money = GetPlayerMoney()
+    local canAffordOnly = (GetOption("canAffordOnly") == true)
+    local source = self.results or {}
+    local displayRows = {}
+    for i = 1, #source do
+        local r = source[i]
+        if (not canAffordOnly) or money <= 0 or ((tonumber(r.buyoutCopper) or 0) <= money) then
+            displayRows[#displayRows + 1] = r
+        end
+    end
 
+    local basketSet = {}
+    if NS.Session and type(NS.Session.GetBasketPlan) == "function" then
+        local basket = NS.Session:GetBasketPlan()
+        if type(basket) == "table" and type(basket.items) == "table" then
+            for i = 1, #basket.items do
+                basketSet[basket.items[i]] = true
+            end
+        end
+    end
+
+    local count = #displayRows
     for i = 1, count do
-        local row = results[i]
+        local row = displayRows[i]
         local rowFrame = self:AcquireRow(i)
         rowFrame.rowData = row
 
-        if row.icon then
-            SafeCall(rowFrame.icon, "SetTexture", row.icon)
-        else
-            SafeCall(rowFrame.icon, "SetTexture", "Interface\\Icons\\INV_Misc_QuestionMark")
-        end
+        local unaffordable = (money > 0 and (tonumber(row.buyoutCopper) or 0) > money)
+        rowFrame.isUnaffordable = unaffordable
+        rowFrame.inBasket = basketSet[row] and true or false
+        SafeCall(rowFrame, "SetAlpha", unaffordable and 0.50 or 1.0)
 
+        SafeCall(rowFrame.icon, "SetTexture", row.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
         SafeCall(rowFrame.nameText, "SetText", ColorizeQuality(row.name or ("Item #" .. tostring(row.itemID or "?")), row.quality))
+        SafeCall(rowFrame.levelText, "SetText", (row.reqLevel and row.reqLevel > 0) and tostring(row.reqLevel) or "-")
         SafeCall(rowFrame.slotText, "SetText", row.slotLabel or row.equipLoc or "")
 
         local gainVal = tonumber(row.gain) or 0
@@ -1565,16 +1752,24 @@ function UI:RenderResults()
         if row.isEstimate then
             buyoutStr = "~" .. buyoutStr
         end
+        if unaffordable then
+            buyoutStr = "|cffff5555" .. buyoutStr .. "|r"
+        end
         SafeCall(rowFrame.buyoutText, "SetText", buyoutStr)
-
         SafeCall(rowFrame.cpgText, "SetText", FormatCostPerGain(row.costPerGain))
 
         local badges = ""
         if row.isWishList then
             badges = badges .. "|cffffd100*|r"
         end
-        if row.vendorPrice and row.buyoutCopper and row.vendorPrice < row.buyoutCopper then
+        if row.vendorPrice and row.buyoutCopper and row.vendorPrice < row.buyoutCopper and not row.vendorRepBlocked then
             badges = badges .. "|cffff8000!|r"
+        end
+        if row.isBestForSlot then
+            badges = badges .. "|cff66ff66+|r"
+        end
+        if basketSet[row] then
+            badges = badges .. "|cff66ddffB|r"
         end
         SafeCall(rowFrame.badgeText, "SetText", badges)
 
@@ -1597,6 +1792,8 @@ function UI:RenderResults()
         if count == 0 then
             if #(self.rawListings or {}) == 0 then
                 SafeCall(self.emptyText, "SetText", "No listings scanned yet. Click 'Scan Upgrades' at the Auction House.")
+            elseif canAffordOnly and #source > 0 then
+                SafeCall(self.emptyText, "SetText", "No affordable upgrades match your current gold.")
             else
                 SafeCall(self.emptyText, "SetText", "No upgrades match your current filters.")
             end
@@ -1623,7 +1820,6 @@ function UI:BuildFrame()
     SafeCall(panel, "EnableMouse", true)
     SafeCall(panel, "RegisterForDrag", "LeftButton")
     SetBackdropSafe(panel, BACKDROP_MAIN, 0.05, 0.05, 0.07, 0.94, 0.45, 0.45, 0.52, 0.95)
-
     SafeCall(panel, "SetScript", "OnDragStart", function(self)
         if not UI.isDocked then
             SafeCall(self, "StartMoving")
@@ -1646,34 +1842,37 @@ function UI:BuildFrame()
     self.headerIcon = headerIcon
 
     local title = CreateLabel(panel, "GameFontNormalLarge", "Forever Auction Upgrades", "LEFT")
-    SafeCall(title, "SetPoint", "TOPLEFT", panel, "TOPLEFT", 44, -10)
+    SafeCall(title, "SetPoint", "TOPLEFT", panel, "TOPLEFT", 44, -8)
     self.titleText = title
 
     local closeBtn = CreateFrame("Button", nil, panel, "UIPanelCloseButton")
     SafeCall(closeBtn, "SetPoint", "TOPRIGHT", panel, "TOPRIGHT", -4, -4)
     SafeCall(closeBtn, "SetScript", "OnClick", function()
-        if IsAuctionHouseOpen() then
-            SetOption("panelOpen", false)
-            if not UI.shownCloseTip then
-                UI.shownCloseTip = true
-                if NS.Print then
-                    NS.Print("Panel hidden. Click the Upgrades button on the Auction House, the minimap icon, or type /fau to reopen.")
-                end
+        if UI:IsAuctionHouseOpen() and not UI.shownCloseTip then
+            UI.shownCloseTip = true
+            if NS.Print then
+                NS.Print("Panel hidden. Click the Upgrades button on the Auction House, the minimap icon, or type /fau to reopen.")
             end
         end
-        UI:Hide()
+        UI:SetPanelOpen(false, "close")
     end)
     self.closeButton = closeBtn
 
     local summary = CreateLabel(panel, "GameFontHighlightSmall", "", "LEFT")
-    SafeCall(summary, "SetPoint", "TOPLEFT", panel, "TOPLEFT", 44, -27)
+    SafeCall(summary, "SetPoint", "TOPLEFT", panel, "TOPLEFT", 44, -25)
     SafeCall(summary, "SetWidth", PANEL_WIDTH - 80)
     self.summaryText = summary
 
-    -- Missing FLB Dependency Banner
+    local telemetry = CreateLabel(panel, "GameFontHighlightSmall", "", "LEFT")
+    SafeCall(telemetry, "SetPoint", "TOPLEFT", panel, "TOPLEFT", 44, -39)
+    SafeCall(telemetry, "SetWidth", PANEL_WIDTH - 80)
+    SafeCall(telemetry, "Hide")
+    self.telemetryText = telemetry
+
+    -- Missing FLB Banner
     local banner = CreateFrame("Frame", nil, panel, "BackdropTemplate")
-    SafeCall(banner, "SetPoint", "TOPLEFT", panel, "TOPLEFT", 10, -48)
-    SafeCall(banner, "SetPoint", "TOPRIGHT", panel, "TOPRIGHT", -10, -48)
+    SafeCall(banner, "SetPoint", "TOPLEFT", panel, "TOPLEFT", 10, -56)
+    SafeCall(banner, "SetPoint", "TOPRIGHT", panel, "TOPRIGHT", -10, -56)
     SafeCall(banner, "SetHeight", 40)
     SetBackdropSafe(banner, BACKDROP_BOX, 0.28, 0.20, 0.02, 0.94, 0.95, 0.78, 0.15, 1.0)
     local bannerText = CreateLabel(banner, "GameFontNormalSmall", "", "LEFT")
@@ -1684,23 +1883,23 @@ function UI:BuildFrame()
     self.banner = banner
     self.bannerText = bannerText
 
-    -- Filter Controls Bar (3 compact rows)
+    -- Filter Controls Bar (3 rows)
     local controls = CreateFrame("Frame", nil, panel, "BackdropTemplate")
-    SafeCall(controls, "SetPoint", "TOPLEFT", panel, "TOPLEFT", 10, -48)
-    SafeCall(controls, "SetPoint", "TOPRIGHT", panel, "TOPRIGHT", -10, -48)
+    SafeCall(controls, "SetPoint", "TOPLEFT", panel, "TOPLEFT", 10, -56)
+    SafeCall(controls, "SetPoint", "TOPRIGHT", panel, "TOPRIGHT", -10, -56)
     SafeCall(controls, "SetHeight", 94)
     SetBackdropSafe(controls, BACKDROP_BOX, 0.09, 0.09, 0.12, 0.90, 0.30, 0.30, 0.36, 0.9)
     self.controlsFrame = controls
 
-    -- Row 1: Spec Line | Max Gold | Min Gain | Dedupe
+    -- Row 1: Spec | Max Gold | Min Gain | Dedupe
     self.specButton = CreateDropdownButton(controls, 194, 22, "Spec: Default", function(btn)
-        UI:OpenSpecDropdown(btn)
+        UI:OpenFilterDropdown("specLine", btn)
     end)
     SafeCall(self.specButton, "SetPoint", "TOPLEFT", controls, "TOPLEFT", 6, -6)
 
     local maxGoldLbl = CreateLabel(controls, "GameFontHighlightSmall", "Max Gold:", "LEFT")
     SafeCall(maxGoldLbl, "SetPoint", "LEFT", self.specButton, "RIGHT", 8, 0)
-    self.maxGoldEdit = CreateNumericEditBox(controls, 56, 20, 7)
+    self.maxGoldEdit = CreateNumericEditBox(controls, 52, 20, 7)
     SafeCall(self.maxGoldEdit, "SetPoint", "LEFT", maxGoldLbl, "RIGHT", 4, 0)
     local function commitMaxGold(editBox)
         local val = tonumber(SafeCall(editBox, "GetText"))
@@ -1710,6 +1909,7 @@ function UI:BuildFrame()
         val = math.floor(val * 10000 + 0.5) / 10000
         SetOption("maxGold", val)
         SafeCall(editBox, "SetText", tostring(val))
+        UI:UpdateInfoStrip()
         UI:RefreshResults()
     end
     SafeCall(self.maxGoldEdit, "SetScript", "OnEnterPressed", function(self)
@@ -1720,7 +1920,7 @@ function UI:BuildFrame()
 
     local minGainLbl = CreateLabel(controls, "GameFontHighlightSmall", "Min Gain:", "LEFT")
     SafeCall(minGainLbl, "SetPoint", "LEFT", self.maxGoldEdit, "RIGHT", 8, 0)
-    self.minGainEdit = CreateNumericEditBox(controls, 48, 20, 6)
+    self.minGainEdit = CreateNumericEditBox(controls, 44, 20, 6)
     SafeCall(self.minGainEdit, "SetPoint", "LEFT", minGainLbl, "RIGHT", 4, 0)
     local function commitMinGain(editBox)
         local raw = tostring(SafeCall(editBox, "GetText") or "")
@@ -1749,37 +1949,25 @@ function UI:BuildFrame()
     end)
     SafeCall(self.dedupeCheck, "SetPoint", "LEFT", self.minGainEdit, "RIGHT", 8, 0)
 
-    -- Row 2: Auto Level | Min / Max Level | Look-Ahead | Min Quality
+    -- Row 2: Auto Level | Min / Max | Look-Ahead | Quality
     self.autoLevelCheck = CreateCheckOption(controls, "Auto Lvl", function(checked)
         SetOption("autoLevel", checked)
-        local _, _, profile = UI:GetFLBAndProfile()
-        UI:UpdateLevelInputs(profile)
+        UI:UpdateLevelInputs(select(3, UI:GetFLBAndProfile()))
     end)
     SafeCall(self.autoLevelCheck, "SetPoint", "TOPLEFT", controls, "TOPLEFT", 6, -34)
 
     local minLvlLbl = CreateLabel(controls, "GameFontHighlightSmall", "Min:", "LEFT")
     SafeCall(minLvlLbl, "SetPoint", "TOPLEFT", controls, "TOPLEFT", 90, -39)
-    self.minLevelEdit = CreateNumericEditBox(controls, 36, 20, 3)
+    self.minLevelEdit = CreateNumericEditBox(controls, 34, 20, 3)
     SafeCall(self.minLevelEdit, "SetPoint", "LEFT", minLvlLbl, "RIGHT", 4, 0)
     local function commitMinLevel(editBox)
         local val = math.floor(tonumber(SafeCall(editBox, "GetText")) or 1)
-        if val < 1 then
-            val = 1
-        elseif val > 60 then
-            val = 60
-        end
-        local currentMax = math.floor(tonumber(GetOption("manualMaxLevel")) or 60)
-        if currentMax < 1 then
-            currentMax = 1
-        elseif currentMax > 60 then
-            currentMax = 60
-        end
+        val = math.max(1, math.min(60, val))
+        local currentMax = math.max(1, math.min(60, math.floor(tonumber(GetOption("manualMaxLevel")) or 60)))
         if val > currentMax then
             currentMax = val
             SetOption("manualMaxLevel", currentMax)
-            if UI.maxLevelEdit then
-                SafeCall(UI.maxLevelEdit, "SetText", tostring(currentMax))
-            end
+            SafeCall(UI.maxLevelEdit, "SetText", tostring(currentMax))
         end
         SetOption("manualMinLevel", val)
         SafeCall(editBox, "SetText", tostring(val))
@@ -1792,27 +1980,16 @@ function UI:BuildFrame()
 
     local maxLvlLbl = CreateLabel(controls, "GameFontHighlightSmall", "Max:", "LEFT")
     SafeCall(maxLvlLbl, "SetPoint", "LEFT", self.minLevelEdit, "RIGHT", 6, 0)
-    self.maxLevelEdit = CreateNumericEditBox(controls, 36, 20, 3)
+    self.maxLevelEdit = CreateNumericEditBox(controls, 34, 20, 3)
     SafeCall(self.maxLevelEdit, "SetPoint", "LEFT", maxLvlLbl, "RIGHT", 4, 0)
     local function commitMaxLevel(editBox)
         local val = math.floor(tonumber(SafeCall(editBox, "GetText")) or 60)
-        if val < 1 then
-            val = 1
-        elseif val > 60 then
-            val = 60
-        end
-        local currentMin = math.floor(tonumber(GetOption("manualMinLevel")) or 1)
-        if currentMin < 1 then
-            currentMin = 1
-        elseif currentMin > 60 then
-            currentMin = 60
-        end
+        val = math.max(1, math.min(60, val))
+        local currentMin = math.max(1, math.min(60, math.floor(tonumber(GetOption("manualMinLevel")) or 1)))
         if val < currentMin then
             currentMin = val
             SetOption("manualMinLevel", currentMin)
-            if UI.minLevelEdit then
-                SafeCall(UI.minLevelEdit, "SetText", tostring(currentMin))
-            end
+            SafeCall(UI.minLevelEdit, "SetText", tostring(currentMin))
         end
         SetOption("manualMaxLevel", val)
         SafeCall(editBox, "SetText", tostring(val))
@@ -1824,18 +2001,18 @@ function UI:BuildFrame()
     SafeCall(self.maxLevelEdit, "SetScript", "OnEditFocusLost", commitMaxLevel)
 
     self.lookAheadButton = CreateDropdownButton(controls, 114, 22, "Ahead: +0 lvls", function(btn)
-        UI:OpenLookAheadDropdown(btn)
+        UI:OpenFilterDropdown("lookAheadLevels", btn)
     end)
     SafeCall(self.lookAheadButton, "SetPoint", "LEFT", self.maxLevelEdit, "RIGHT", 10, 0)
 
-    self.qualityButton = CreateDropdownButton(controls, 152, 22, "Min: Uncommon+", function(btn)
-        UI:OpenQualityDropdown(btn)
+    self.qualityButton = CreateDropdownButton(controls, 146, 22, "Min: Uncommon+", function(btn)
+        UI:OpenFilterDropdown("minQuality", btn)
     end)
     SafeCall(self.qualityButton, "SetPoint", "LEFT", self.lookAheadButton, "RIGHT", 6, 0)
 
-    -- Row 3: Slot Filter | Sort Segmented Buttons
-    self.slotButton = CreateDropdownButton(controls, 156, 22, "Slot: All Slots", function(btn)
-        UI:OpenSlotDropdown(btn)
+    -- Row 3: Slot | Sort
+    self.slotButton = CreateDropdownButton(controls, 144, 22, "Slot: All Slots", function(btn)
+        UI:OpenFilterDropdown("slotFilter", btn)
     end)
     SafeCall(self.slotButton, "SetPoint", "TOPLEFT", controls, "TOPLEFT", 6, -64)
 
@@ -1844,7 +2021,8 @@ function UI:BuildFrame()
 
     self.sortButtons = {}
     local prevAnchor = sortLbl
-    for i, opt in ipairs(SORT_OPTIONS) do
+    for i = 1, #SORT_OPTIONS do
+        local opt = SORT_OPTIONS[i]
         local btn = CreateSmallButton(controls, opt.width, 22, opt.label, function()
             UI:SetSortMode(opt.mode)
         end)
@@ -1852,34 +2030,29 @@ function UI:BuildFrame()
         local hl = CreateFrame("Frame", nil, btn, "BackdropTemplate")
         SafeCall(hl, "SetAllPoints", btn)
         SafeCall(hl, "Hide")
-        table.insert(self.sortButtons, {
-            mode = opt.mode,
-            label = opt.label,
-            button = btn,
-            highlight = hl,
-        })
+        self.sortButtons[i] = { mode = opt.mode, label = opt.label, button = btn, highlight = hl }
         prevAnchor = btn
     end
 
-    -- Action & Status Bar
+    -- Action & Toolbar Bar
     local actionBar = CreateFrame("Frame", nil, panel, "BackdropTemplate")
     SafeCall(actionBar, "SetPoint", "TOPLEFT", controls, "BOTTOMLEFT", 0, -4)
     SafeCall(actionBar, "SetPoint", "TOPRIGHT", controls, "BOTTOMRIGHT", 0, -4)
-    SafeCall(actionBar, "SetHeight", 48)
+    SafeCall(actionBar, "SetHeight", 68)
     SetBackdropSafe(actionBar, BACKDROP_BOX, 0.08, 0.08, 0.10, 0.90, 0.28, 0.28, 0.34, 0.9)
     self.actionBar = actionBar
 
-    self.scanButton = CreateSmallButton(actionBar, 104, 22, "Scan Upgrades", function()
+    self.scanButton = CreateSmallButton(actionBar, 98, 22, "Scan Upgrades", function()
         UI:StartScan()
     end)
     SafeCall(self.scanButton, "SetPoint", "TOPLEFT", actionBar, "TOPLEFT", 6, -5)
 
-    self.wishListButton = CreateSmallButton(actionBar, 70, 22, "Wish List", function()
+    self.wishListButton = CreateSmallButton(actionBar, 66, 22, "Wish List", function()
         UI:StartWishListScan()
     end)
     SafeCall(self.wishListButton, "SetPoint", "LEFT", self.scanButton, "RIGHT", 4, 0)
 
-    self.cancelButton = CreateSmallButton(actionBar, 58, 22, "Cancel", function()
+    self.cancelButton = CreateSmallButton(actionBar, 54, 22, "Cancel", function()
         if NS.Session and type(NS.Session.CancelScan) == "function" then
             NS.Session:CancelScan()
         elseif NS.Scanner and NS.Scanner.Cancel then
@@ -1889,52 +2062,64 @@ function UI:BuildFrame()
     SafeCall(self.cancelButton, "SetPoint", "LEFT", self.wishListButton, "RIGHT", 4, 0)
     SafeCall(self.cancelButton, "Hide")
 
-    self.depthButton = CreateDropdownButton(actionBar, 118, 22, "Depth: All", function(btn)
-        UI:OpenDepthDropdown(btn)
+    self.depthButton = CreateDropdownButton(actionBar, 108, 22, "Depth: All", function(btn)
+        UI:OpenFilterDropdown("detailLimit", btn)
     end)
     SafeCall(self.depthButton, "SetPoint", "TOPRIGHT", actionBar, "TOPRIGHT", -6, -5)
-    SafeCall(self.depthButton, "SetScript", "OnEnter", function(self)
-        if GameTooltip then
-            SafeCall(GameTooltip, "SetOwner", self, "ANCHOR_RIGHT")
-            SafeCall(GameTooltip, "SetText", "Stage 2 Inspection Depth", 1.0, 0.82, 0.0)
-            SafeCall(
-                GameTooltip,
-                "AddLine",
-                "Maximum items to inspect in Stage 2 (All = uncapped, 200, or 80). Disabled in Fast mode.",
-                1.0, 1.0, 1.0, true
-            )
-            SafeCall(GameTooltip, "Show")
-        end
-    end)
-    SafeCall(self.depthButton, "SetScript", "OnLeave", function()
-        if GameTooltip then
-            SafeCall(GameTooltip, "Hide")
-        end
-    end)
 
-    self.scanModeButton = CreateDropdownButton(actionBar, 134, 22, "Mode: Balanced", function(btn)
-        UI:OpenScanModeDropdown(btn)
+    self.scanModeButton = CreateDropdownButton(actionBar, 128, 22, "Mode: Balanced", function(btn)
+        UI:OpenFilterDropdown("scanMode", btn)
     end)
     SafeCall(self.scanModeButton, "SetPoint", "RIGHT", self.depthButton, "LEFT", -6, 0)
-    SafeCall(self.scanModeButton, "SetScript", "OnEnter", function(self)
-        if GameTooltip then
-            SafeCall(GameTooltip, "SetOwner", self, "ANCHOR_RIGHT")
-            SafeCall(GameTooltip, "SetText", "Scan Mode", 1.0, 0.82, 0.0)
-            SafeCall(GameTooltip, "AddLine", "Balanced: Fast estimates + Stage 2 for uncached random-suffix items.", 1.0, 1.0, 1.0, true)
-            SafeCall(GameTooltip, "AddLine", "Fast: Browse + cached suffix links only (0 Stage 2 queries, ~1-2s).", 0.8, 0.95, 1.0, true)
-            SafeCall(GameTooltip, "AddLine", "Exact: Full Stage 2 exact buyout & auction ID lookup for all items.", 1.0, 0.85, 0.6, true)
-            SafeCall(GameTooltip, "Show")
+
+    -- Toolbar Row 2: Can Afford | Multi-Spec | Presets | Send to Auctionator
+    self.canAffordCheck = CreateCheckOption(actionBar, "Can Afford", function(checked)
+        SetOption("canAffordOnly", checked)
+        UI:RenderResults()
+    end)
+    SafeCall(self.canAffordCheck, "SetPoint", "TOPLEFT", actionBar, "TOPLEFT", 6, -29)
+
+    self.multiSpecCheck = CreateCheckOption(actionBar, "Multi-Spec", function(checked)
+        SetOption("multiSpec", checked)
+        UI:RefreshResults()
+    end)
+    SafeCall(self.multiSpecCheck, "SetPoint", "LEFT", self.canAffordCheck, "RIGHT", 68, 0)
+
+    self.presetsButton = CreateDropdownButton(actionBar, 94, 20, "Presets", function(btn)
+        UI:OpenPresetsDropdown(btn)
+    end)
+    SafeCall(self.presetsButton, "SetPoint", "LEFT", self.multiSpecCheck, "RIGHT", 70, 0)
+
+    self.exportAuctionatorButton = CreateSmallButton(actionBar, 128, 20, "Send to Auctionator", function()
+        if NS.Session and type(NS.Session.ExportToAuctionator) == "function" then
+            local ok, countOrErr = NS.Session:ExportToAuctionator()
+            if ok then
+                UI:SetStatus(string.format("Sent %d items to Auctionator Shopping.", countOrErr))
+            else
+                UI:SetStatus(tostring(countOrErr or "Auctionator export unavailable."))
+            end
         end
     end)
-    SafeCall(self.scanModeButton, "SetScript", "OnLeave", function()
-        if GameTooltip then
-            SafeCall(GameTooltip, "Hide")
-        end
-    end)
+    SafeCall(self.exportAuctionatorButton, "SetPoint", "RIGHT", actionBar, "RIGHT", -6, 5)
+    SafeCall(self.exportAuctionatorButton, "Hide")
 
     self.statusText = CreateLabel(actionBar, "GameFontHighlightSmall", "Open the Auction House to scan", "LEFT")
-    SafeCall(self.statusText, "SetPoint", "BOTTOMLEFT", actionBar, "BOTTOMLEFT", 8, 5)
-    SafeCall(self.statusText, "SetPoint", "BOTTOMRIGHT", actionBar, "BOTTOMRIGHT", -8, 5)
+    SafeCall(self.statusText, "SetPoint", "BOTTOMLEFT", actionBar, "BOTTOMLEFT", 8, 4)
+    SafeCall(self.statusText, "SetPoint", "BOTTOMRIGHT", actionBar, "BOTTOMRIGHT", -8, 4)
+
+    -- Compact Info Strip (stale hint / WL summary / basket plan)
+    local infoStrip = CreateFrame("Frame", nil, panel, "BackdropTemplate")
+    SafeCall(infoStrip, "SetPoint", "TOPLEFT", actionBar, "BOTTOMLEFT", 0, -2)
+    SafeCall(infoStrip, "SetPoint", "TOPRIGHT", actionBar, "BOTTOMRIGHT", 0, -2)
+    SafeCall(infoStrip, "SetHeight", 16)
+    SetBackdropSafe(infoStrip, BACKDROP_BOX, 0.10, 0.10, 0.14, 0.85, 0.30, 0.35, 0.45, 0.8)
+    local infoStripText = CreateLabel(infoStrip, "GameFontHighlightSmall", "", "LEFT")
+    SafeCall(infoStripText, "SetPoint", "LEFT", infoStrip, "LEFT", 6, 0)
+    SafeCall(infoStripText, "SetPoint", "RIGHT", infoStrip, "RIGHT", -6, 0)
+    SafeCall(infoStripText, "SetWordWrap", false)
+    SafeCall(infoStrip, "Hide")
+    self.infoStrip = infoStrip
+    self.infoStripText = infoStripText
 
     -- Footer Bar (Selection + Safe Buy)
     local footer = CreateFrame("Frame", nil, panel, "BackdropTemplate")
@@ -1954,26 +2139,38 @@ function UI:BuildFrame()
     SafeCall(self.selectedText, "SetPoint", "RIGHT", self.buyButton, "LEFT", -8, 0)
     SafeCall(self.selectedText, "SetWordWrap", false)
 
-    -- Results Table Header
+    -- Results Table Header (clickable sort headers)
     local tableHeader = CreateFrame("Frame", nil, panel, "BackdropTemplate")
-    SafeCall(tableHeader, "SetPoint", "TOPLEFT", actionBar, "BOTTOMLEFT", 0, -4)
-    SafeCall(tableHeader, "SetPoint", "TOPRIGHT", actionBar, "BOTTOMRIGHT", 0, -4)
+    SafeCall(tableHeader, "SetPoint", "TOPLEFT", actionBar, "BOTTOMLEFT", 0, -20)
+    SafeCall(tableHeader, "SetPoint", "TOPRIGHT", actionBar, "BOTTOMRIGHT", 0, -20)
     SafeCall(tableHeader, "SetHeight", 20)
     SetBackdropSafe(tableHeader, BACKDROP_BOX, 0.12, 0.12, 0.16, 0.95, 0.30, 0.30, 0.38, 0.9)
     self.tableHeader = tableHeader
 
+    self.headerButtons = {}
     local cols = {
-        { text = "Item", x = 26, w = 178, justify = "LEFT" },
-        { text = "Slot", x = 208, w = 68, justify = "LEFT" },
-        { text = "+Gain", x = 280, w = 58, justify = "RIGHT" },
-        { text = "Buyout", x = 342, w = 86, justify = "RIGHT" },
-        { text = "g/pt", x = 432, w = 54, justify = "RIGHT" },
-        { text = "Info", x = 488, w = 28, justify = "CENTER" },
+        { id = "item", text = "Item", x = 25, w = 146, justify = "LEFT", sortMode = "PRICE" },
+        { id = "level", text = "Lvl", x = 174, w = 26, justify = "CENTER", sortMode = "PRICE" },
+        { id = "slot", text = "Slot", x = 203, w = 62, justify = "LEFT", sortMode = "PRICE" },
+        { id = "gain", text = "+Gain", x = 268, w = 54, justify = "RIGHT", sortMode = "GAIN" },
+        { id = "buyout", text = "Buyout", x = 325, w = 82, justify = "RIGHT", sortMode = "PRICE" },
+        { id = "cpg", text = "g/pt", x = 410, w = 52, justify = "RIGHT", sortMode = "VALUE" },
+        { id = "info", text = "Info", x = 465, w = 48, justify = "CENTER", sortMode = nil },
     }
-    for _, col in ipairs(cols) do
-        local lbl = CreateLabel(tableHeader, "GameFontNormalSmall", col.text, col.justify)
-        SafeCall(lbl, "SetPoint", "LEFT", tableHeader, "LEFT", col.x, 0)
-        SafeCall(lbl, "SetWidth", col.w)
+    for i = 1, #cols do
+        local col = cols[i]
+        local hdrBtn = CreateFrame("Button", nil, tableHeader)
+        SafeCall(hdrBtn, "SetSize", col.w, 18)
+        SafeCall(hdrBtn, "SetPoint", "LEFT", tableHeader, "LEFT", col.x, 0)
+        local lbl = CreateLabel(hdrBtn, "GameFontNormalSmall", col.text, col.justify)
+        SafeCall(lbl, "SetAllPoints", hdrBtn)
+        hdrBtn.label = lbl
+        if col.sortMode then
+            SafeCall(hdrBtn, "SetScript", "OnClick", function()
+                UI:SetSortMode(col.sortMode)
+            end)
+        end
+        self.headerButtons[col.id] = hdrBtn
     end
 
     -- Scrollable Results Frame
@@ -1992,11 +2189,13 @@ function UI:BuildFrame()
     SafeCall(emptyText, "SetWidth", 440)
     self.emptyText = emptyText
 
-    -- Docked Reopen Button on AuctionHouseFrame (visible when AH is open & panel is hidden)
+    -- Docked, Draggable Reopen Button on AuctionHouseFrame
     local reopenBtn = CreateFrame("Button", "ForeverAuctionUpgradesReopenButton", UIParent, "UIPanelButtonTemplate")
     SafeCall(reopenBtn, "SetSize", 104, 26)
     SafeCall(reopenBtn, "SetFrameStrata", "HIGH")
     SafeCall(reopenBtn, "SetClampedToScreen", true)
+    SafeCall(reopenBtn, "SetMovable", true)
+    SafeCall(reopenBtn, "RegisterForDrag", "LeftButton")
     SafeCall(reopenBtn, "SetText", "Upgrades")
     SafeCall(reopenBtn, "RegisterForClicks", "LeftButtonUp")
     local reopenIcon = SafeCall(reopenBtn, "CreateTexture", nil, "ARTWORK")
@@ -2019,15 +2218,32 @@ function UI:BuildFrame()
         SafeCall(reopenFS, "SetPoint", "RIGHT", reopenBtn, "RIGHT", -6, 0)
         SafeCall(reopenFS, "SetJustifyH", "CENTER")
     end
+    local reopenDragged = false
+    SafeCall(reopenBtn, "SetScript", "OnDragStart", function(self)
+        reopenDragged = true
+        SafeCall(self, "StartMoving")
+    end)
+    SafeCall(reopenBtn, "SetScript", "OnDragStop", function(self)
+        SafeCall(self, "StopMovingOrSizing")
+        if type(self.GetPoint) == "function" then
+            local pt, _, relPt, x, y = self:GetPoint(1)
+            if type(x) == "number" and type(y) == "number" then
+                UI.reopenOffset = { point = pt or "CENTER", relPoint = relPt or "CENTER", x = x, y = y }
+            end
+        end
+    end)
     SafeCall(reopenBtn, "SetScript", "OnClick", function()
-        SetOption("panelOpen", true)
-        UI:Show()
+        if reopenDragged then
+            reopenDragged = false
+            return
+        end
+        UI:SetPanelOpen(true, "reopen")
     end)
     SafeCall(reopenBtn, "SetScript", "OnEnter", function(self)
         if GameTooltip then
             SafeCall(GameTooltip, "SetOwner", self, "ANCHOR_RIGHT")
             SafeCall(GameTooltip, "SetText", "Forever Auction Upgrades", 1.0, 0.82, 0.0)
-            SafeCall(GameTooltip, "AddLine", "Click to open the upgrade finder panel.", 1.0, 1.0, 1.0, true)
+            SafeCall(GameTooltip, "AddLine", "Click to open. Drag to reposition.", 1.0, 1.0, 1.0, true)
             SafeCall(GameTooltip, "Show")
         end
     end)
@@ -2078,10 +2294,6 @@ function UI:OnEvent(event)
     elseif event == "AUCTION_HOUSE_CLOSED" then
         self.isAuctionHouseOpen = false
         self.fetchingDetails = false
-        self.scanSessionId = self.scanSessionId + 1
-        self.hasDeliveredFirstPartial = false
-        self.pendingPartialRefresh = false
-        self.lastScanProgressText = nil
         self:Hide()
         self:UpdateActionButtons()
         self:UpdateReopenButton()
@@ -2107,13 +2319,14 @@ function UI:RegisterEventsAndCallbacks()
 
     if NS.RegisterCallback then
         NS.RegisterCallback("FLB_CHANGED", function()
-            UI:SyncControlsFromOptions()
             if NS.Session and type(NS.Session.HandleFLBChanged) == "function" then
                 if UI.rawListings ~= NS.Session:GetRawListings() then
                     NS.Session:SetRawListings(UI.rawListings or {})
                 end
                 NS.Session:HandleFLBChanged()
-            elseif UI.rawListings and #UI.rawListings > 0 then
+            end
+            UI:SyncControlsFromOptions()
+            if (not (NS.Session and type(NS.Session.HandleFLBChanged) == "function")) and UI.rawListings and #UI.rawListings > 0 then
                 UI:RefreshResults()
             end
         end)
@@ -2188,17 +2401,7 @@ function UI:Toggle()
         self:Init()
     end
     local shown = self.panel and SafeCall(self.panel, "IsShown")
-    if shown then
-        if IsAuctionHouseOpen() then
-            SetOption("panelOpen", false)
-        end
-        self:Hide()
-    else
-        if IsAuctionHouseOpen() then
-            SetOption("panelOpen", true)
-        end
-        self:Show()
-    end
+    return self:SetPanelOpen(not shown, "toggle")
 end
 
 if NS.OnReady then

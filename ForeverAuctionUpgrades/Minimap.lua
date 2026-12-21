@@ -9,7 +9,7 @@ local ICON_NAME = "ForeverAuctionUpgrades"
 local isRegistered = false
 local ldbObject = nil
 local registeredIconLib = nil
-local fallbackDB = { hide = false }
+local localFallbackDB = { hide = false }
 
 local function getMinimapDB()
     if type(NS.GetMinimapDB) == "function" then
@@ -18,13 +18,7 @@ local function getMinimapDB()
             return db
         end
     end
-    if type(ForeverAuctionUpgradesDB) == "table" then
-        if type(ForeverAuctionUpgradesDB.minimap) ~= "table" then
-            ForeverAuctionUpgradesDB.minimap = { hide = false }
-        end
-        return ForeverAuctionUpgradesDB.minimap
-    end
-    return fallbackDB
+    return localFallbackDB
 end
 
 local function getLibrary(name)
@@ -46,6 +40,9 @@ local function getLibrary(name)
 end
 
 local function isAuctionHouseOpen()
+    if NS.UI and type(NS.UI.IsAuctionHouseOpen) == "function" then
+        return NS.UI:IsAuctionHouseOpen()
+    end
     return AuctionHouseFrame and type(AuctionHouseFrame.IsShown) == "function" and AuctionHouseFrame:IsShown() and true or false
 end
 
@@ -68,11 +65,8 @@ function Minimap:Init()
                 icon = NS.EMBLEM_TEXTURE or "Interface\\AddOns\\ForeverAuctionUpgrades\\Media\\Emblem",
                 OnClick = function(_, button)
                     if button == "RightButton" then
-                        if isAuctionHouseOpen() and NS.UI and type(NS.UI.StartScan) == "function" then
-                            if type(NS.UI.Show) == "function" then
-                                NS.UI:Show()
-                            end
-                            NS.UI:StartScan()
+                        if isAuctionHouseOpen() and NS.UI and type(NS.UI.RequestScanFromLauncher) == "function" then
+                            NS.UI:RequestScanFromLauncher()
                         elseif NS.UI and type(NS.UI.Toggle) == "function" then
                             NS.UI:Toggle()
                         end

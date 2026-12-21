@@ -1438,23 +1438,23 @@ test("F3: UI filter cycling (specLine, lookAhead, quality, slot, sort), live FLB
     NS.UI:RefreshResults()
     assertEq(#NS.UI.results, 2, "1004 hidden when lookAhead=0")
 
-    -- Cycle spec line -> line 2 halves gain in mock
-    NS.UI:CycleSpecLine(1)
+    -- Switch spec line -> line 2 halves gain in mock
+    NS.UI:SelectFilterValue("specLine", 2)
     assertEq(NS.GetOption("specLine"), 2)
     assertEq(NS.UI.results[1].gain, 1.0, "Off-spec line 2 should pass line=2 to FLB.GetGain")
 
-    -- Cycle back to line 1
-    NS.UI:CycleSpecLine(1)
+    -- Switch back to line 1
+    NS.UI:SelectFilterValue("specLine", 1)
     assertEq(NS.GetOption("specLine"), 1)
     assertEq(NS.UI.results[1].gain, 2.0)
 
-    -- Cycle lookAhead -> +3 enables includeLater -> 1004 appears
-    NS.UI:CycleLookAhead(1)
+    -- Switch lookAhead -> +3 enables includeLater -> 1004 appears
+    NS.UI:SelectFilterValue("lookAheadLevels", 3)
     assertEq(NS.GetOption("lookAheadLevels"), 3)
     assertEq(#NS.UI.results, 3)
 
-    -- Cycle minQuality -> Rare+ (3) excludes Uncommon 1001
-    NS.UI:CycleQuality(1)
+    -- Switch minQuality -> Rare+ (3) excludes Uncommon 1001
+    NS.UI:SelectFilterValue("minQuality", 3)
     assertEq(NS.GetOption("minQuality"), 3)
     assertEq(#NS.UI.results, 2)
 
@@ -1788,13 +1788,13 @@ test("G6: Slot 2-column dropdown list UI, close triggers (toggle/click/Escape/Hi
     assertEq(NS.GetOption("detailLimit"), 0)
     assertTrue(NS.UI.depthButton:IsEnabled(), "depthButton enabled in BALANCED mode")
 
-    NS.UI:SelectScanMode("FAST")
+    NS.UI:SelectFilterValue("scanMode", "FAST")
     assertEq(NS.GetOption("scanMode"), "FAST")
     assertFalse(NS.UI.depthButton:IsEnabled(), "depthButton must be disabled in FAST mode")
 
-    NS.UI:SelectScanMode("EXACT")
+    NS.UI:SelectFilterValue("scanMode", "EXACT")
     assertTrue(NS.UI.depthButton:IsEnabled(), "depthButton enabled in EXACT mode")
-    NS.UI:SelectDetailLimit(200)
+    NS.UI:SelectFilterValue("detailLimit", 200)
     assertEq(NS.GetOption("detailLimit"), 200)
 
     local scanOpts = NS.UI:BuildScanOptions()
@@ -2548,6 +2548,7 @@ test("K5: Cached GetCharacterTelemetry() does not re-call GetTotals until invali
     end
     ForeverLevelingBiS_API.GetHit = function() return 4 end
     ForeverLevelingBiS_API.GetWeights = function() return { STR = 2.0, AGI = 1.5 }, { source = "default" } end
+    NS.ItemIntel:InvalidateTelemetry()
 
     local t1 = NS.ItemIntel:GetCharacterTelemetry(1)
     local t2 = NS.ItemIntel:GetCharacterTelemetry(1)
@@ -3250,6 +3251,330 @@ test("M6: Session:ExportToAuctionator soft integration and UI end-to-end purchas
     assertEq(#NS.UI.results, 0, "Purchased auction must be removed from UI.results after OnAccept")
     assertTrue(NS.PurchaseFlow:IsPurchased(9991))
     NS.PurchaseFlow:ResetPurchased()
+end)
+
+-- ============================================================================
+-- N. Milestone 5: FilterMenu (C8), Visibility Seam (C9) & Rich UX Features
+-- ============================================================================
+
+test("N1: C8 data-driven FilterMenu seam and deletion of dead Cycle* helpers", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    assertTrue(NS.UI.CycleSpecLine == nil, "CycleSpecLine must be deleted")
+    assertTrue(NS.UI.CycleLookAhead == nil, "CycleLookAhead must be deleted")
+    assertTrue(NS.UI.CycleQuality == nil, "CycleQuality must be deleted")
+    assertTrue(NS.UI.CycleSlotFilter == nil, "CycleSlotFilter must be deleted")
+
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+
+    NS.UI:UpdateAllFilterButtons()
+    assertContains(NS.UI.slotButton:GetText(), "All Slots")
+    assertContains(NS.UI.qualityButton:GetText(), "Uncommon+")
+    assertContains(NS.UI.lookAheadButton:GetText(), "+0 lvls")
+    assertContains(NS.UI.scanModeButton:GetText(), "Balanced")
+    assertContains(NS.UI.depthButton:GetText(), "All")
+
+    NS.UI:SelectFilterValue("slotFilter", "CHEST")
+    assertEq(NS.GetOption("slotFilter"), "CHEST")
+    assertEq(NS.UI.slotButton:GetText(), "Slot: Chest")
+
+    NS.UI:SelectFilterValue("scanMode", "FAST")
+    assertFalse(NS.UI.depthButton:IsEnabled(), "FAST mode disables depth button via unified FilterMenu")
+    assertFalse(NS.UI:OpenFilterDropdown("detailLimit"), "Disabled depth dropdown must not open in FAST mode")
+
+    NS.UI:SelectFilterValue("scanMode", "EXACT")
+    NS.UI:SelectFilterValue("detailLimit", 80)
+    assertTrue(NS.UI.depthButton:IsEnabled())
+    assertEq(NS.UI.depthButton:GetText(), "Depth: 80")
+end)
+
+test("N2: C9 unified Panel Visibility seam and pure Minimap adapter", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Missing DB fallback in Core.lua guarantees GetMinimapDB always returns a table
+    local origDB = ForeverAuctionUpgradesDB
+    ForeverAuctionUpgradesDB = nil
+    local fallback = NS.GetMinimapDB()
+    assertTrue(type(fallback) == "table", "NS.GetMinimapDB must return fallback table when DB absent")
+    ForeverAuctionUpgradesDB = origDB
+
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+    assertTrue(NS.UI:IsAuctionHouseOpen())
+
+    -- SetPanelOpen persists panelOpen option consistently
+    NS.UI:SetPanelOpen(false)
+    assertEq(NS.GetOption("panelOpen"), false)
+    assertFalse(NS.UI.panel:IsShown())
+
+    -- RequestScanFromLauncher re-opens panel, persists panelOpen=true, and starts scan
+    local ok = NS.UI:RequestScanFromLauncher()
+    assertTrue(ok)
+    assertEq(NS.GetOption("panelOpen"), true)
+    assertTrue(NS.UI.panel:IsShown())
+    assertTrue(NS.Scanner:IsScanning())
+    NS.Scanner:Cancel()
+end)
+
+test("N3: Narrow-screen docking avoids AH overlap and reopen button supports drag positioning", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local origGetWidth = UIParent.GetWidth
+    local origGetRight = AuctionHouseFrame.GetRight
+    local origGetLeft = AuctionHouseFrame.GetLeft
+
+    -- Case 1: Plenty of room on right -> scale 1.0, dock RIGHT
+    UIParent.GetWidth = function() return 1920 end
+    AuctionHouseFrame.GetRight = function() return 900 end
+    AuctionHouseFrame.GetLeft = function() return 100 end
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+    assertEq(NS.UI.dockSide, "RIGHT")
+    assertEq(NS.UI.panelScale, 1.0)
+
+    -- Case 2: Tight right side (450px avail) -> still RIGHT but auto-scaled below 1.0
+    UIParent.GetWidth = function() return 1280 end
+    AuctionHouseFrame.GetRight = function() return 822 end
+    AuctionHouseFrame.GetLeft = function() return 20 end
+    NS.UI:UpdateDocking()
+    assertEq(NS.UI.dockSide, "RIGHT")
+    assertTrue(NS.UI.panelScale < 1.0 and NS.UI.panelScale >= 0.65, "Narrow right edge should scale down panel")
+
+    -- Case 3: No room on right, room on left -> dock LEFT
+    UIParent.GetWidth = function() return 1280 end
+    AuctionHouseFrame.GetRight = function() return 1250 end
+    AuctionHouseFrame.GetLeft = function() return 450 end
+    NS.UI:UpdateDocking()
+    assertEq(NS.UI.dockSide, "LEFT")
+
+    -- Draggable reopen button saves offset on DragStop and ignores accidental OnClick after drag
+    NS.UI:SetPanelOpen(false)
+    assertTrue(NS.UI.reopenButton:IsShown())
+    NS.UI.reopenButton.GetPoint = function() return "CENTER", UIParent, "CENTER", 120, -40 end
+    NS.UI.reopenButton:GetScript("OnDragStart")(NS.UI.reopenButton)
+    NS.UI.reopenButton:GetScript("OnDragStop")(NS.UI.reopenButton)
+    assertTrue(NS.UI.reopenOffset ~= nil and NS.UI.reopenOffset.x == 120 and NS.UI.reopenOffset.y == -40)
+    NS.UI.reopenButton:GetScript("OnClick")(NS.UI.reopenButton)
+    assertFalse(NS.UI.panel:IsShown(), "Click immediately after drag must not open panel")
+    NS.UI.reopenButton:GetScript("OnClick")(NS.UI.reopenButton)
+    assertTrue(NS.UI.panel:IsShown(), "Normal click after drag opens panel")
+
+    UIParent.GetWidth = origGetWidth
+    AuctionHouseFrame.GetRight = origGetRight
+    AuctionHouseFrame.GetLeft = origGetLeft
+end)
+
+test("N4: Row click modifiers (Shift chat link, Ctrl dress-up, Right-click ignore, Shift+Right snooze)", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local origShift = IsShiftKeyDown
+    local origCtrl = IsControlKeyDown
+    local origInsert = ChatEdit_InsertLink
+    local origDress = DressUpItemLink
+    local linked, dressed = nil, nil
+    local shiftFlag, ctrlFlag = false, false
+
+    IsShiftKeyDown = function() return shiftFlag end
+    IsControlKeyDown = function() return ctrlFlag end
+    ChatEdit_InsertLink = function(l) linked = l end
+    DressUpItemLink = function(l) dressed = l end
+
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+    NS.UI.rawListings = {
+        { itemKey = { itemID = 1001, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 10000, auctionID = 101, isEstimate = false },
+        { itemKey = { itemID = 1003, itemSuffix = 0 }, itemID = 1003, buyoutCopper = 20000, auctionID = 102, isEstimate = false },
+    }
+    NS.UI:RefreshResults()
+    assertEq(#NS.UI.results, 2)
+
+    local row1 = NS.UI.results[1]
+    local row2 = NS.UI.results[2]
+
+    -- Shift-click inserts chat link
+    shiftFlag = true; ctrlFlag = false
+    NS.UI:HandleRowClick(row1, "LeftButton")
+    assertTrue(linked ~= nil)
+
+    -- Ctrl-click dresses up item
+    shiftFlag = false; ctrlFlag = true
+    NS.UI:HandleRowClick(row1, "LeftButton")
+    assertTrue(dressed ~= nil)
+
+    -- Plain right-click permanently ignores row1
+    shiftFlag = false; ctrlFlag = false
+    NS.UI:HandleRowClick(row1, "RightButton")
+    assertEq(#NS.UI.results, 1, "Ignored item must disappear immediately")
+    local cnt = NS.GetIgnoredCount()
+    assertEq(cnt.permanent, 1)
+
+    -- Shift+right-click session-snoozes row2
+    shiftFlag = true
+    NS.UI:HandleRowClick(row2, "RightButton")
+    assertEq(#NS.UI.results, 0, "Snoozed item must disappear immediately")
+    cnt = NS.GetIgnoredCount()
+    assertEq(cnt.session, 1)
+
+    -- /fau clearignore restores both
+    SlashCmdList["FOREVERAUCTIONUPGRADES"]("clearignore")
+    assertEq(#NS.UI.results, 2)
+
+    IsShiftKeyDown = origShift
+    IsControlKeyDown = origCtrl
+    ChatEdit_InsertLink = origInsert
+    DressUpItemLink = origDress
+end)
+
+test("N5: Clickable column headers, visible Lvl column, wallet affordability dimming & canAffordOnly", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local origMoney = GetMoney
+    GetMoney = function() return 15000 end
+
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+    NS.UI.rawListings = {
+        { itemKey = { itemID = 1001, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 10000, auctionID = 201, isEstimate = false },
+        { itemKey = { itemID = 1003, itemSuffix = 0 }, itemID = 1003, buyoutCopper = 30000, auctionID = 202, isEstimate = false },
+    }
+    NS.UI:RefreshResults()
+    assertEq(NS.UI.activeRowCount, 2)
+    assertFalse(NS.UI.rowPool[1].isUnaffordable)
+    assertTrue(NS.UI.rowPool[2].isUnaffordable, "30000c item must be dimmed when wallet has 15000c")
+    assertTrue(NS.UI.rowPool[1].levelText:GetText() ~= "", "Level column must display item reqLevel")
+
+    -- Clickable +Gain header switches sort mode to GAIN
+    local gainHdr = NS.UI.headerButtons.gain
+    assertTrue(gainHdr ~= nil)
+    gainHdr:GetScript("OnClick")(gainHdr)
+    assertEq(NS.GetOption("sortMode"), "GAIN")
+
+    -- Clickable g/pt header switches sort mode to VALUE
+    NS.UI.headerButtons.cpg:GetScript("OnClick")(NS.UI.headerButtons.cpg)
+    assertEq(NS.GetOption("sortMode"), "VALUE")
+
+    -- canAffordOnly filters out the 30000c item
+    NS.SetOption("canAffordOnly", true)
+    NS.UI:RenderResults()
+    assertEq(NS.UI.activeRowCount, 1, "canAffordOnly must hide unaffordable listings")
+
+    GetMoney = origMoney
+end)
+
+test("N6: Rich tooltip renders equipped/Empty Slot, sources, market delta, session delta, multi-spec & alt WL", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local origTooltip = GameTooltip
+    local lines = {}
+    GameTooltip = {
+        SetOwner = function() lines = {} end,
+        SetHyperlink = function() end,
+        SetItemByID = function() end,
+        SetText = function(_, t) lines[#lines + 1] = tostring(t) end,
+        AddLine = function(_, t) lines[#lines + 1] = tostring(t) end,
+        AddDoubleLine = function(_, l, r) lines[#lines + 1] = tostring(l) .. " " .. tostring(r) end,
+        Show = function() end,
+        Hide = function() end,
+    }
+
+    local fakeFrame = {
+        rowData = {
+            itemID = 9001,
+            name = "Test Blade",
+            itemLink = "|Hitem:9001|h[Test Blade]|h",
+            gain = 5.5,
+            pctGain = 12.3,
+            costPerGain = 2000,
+            buyoutCopper = 11000,
+            isEmptySlot = true,
+            marketPriceCopper = 20000,
+            marketDeltaPct = -45,
+            marketAgeDays = 2,
+            prevPriceCopper = 15000,
+            priceDeltaCopper = -4000,
+            isWishList = true,
+            wishListName = "Alt Gear",
+            wishListAccount = true,
+            wishListBy = "Thrall",
+            vendorPrice = nil,
+            vendorRepBlocked = true,
+            vendorRepText = "Requires Exalted with Stormpike Guard",
+            sourceAlternatives = { { kind = "drop", text = "Deadmines - Rhahk'Zor (5.2%)" } },
+            specGains = { { index = 1, label = "Arms", gain = 5.5 }, { index = 2, label = "Prot", gain = 1.2 } },
+            bestSlotSpecs = { [1] = true },
+        }
+    }
+    NS.UI:ShowRowTooltip(fakeFrame)
+    local joined = table.concat(lines, "\n")
+    assertContains(joined, "Empty Slot")
+    assertContains(joined, "-45%")
+    assertContains(joined, "2d old")
+    assertContains(joined, "Last Scan:")
+    assertContains(joined, "Alt Gear")
+    assertContains(joined, "[Account]")
+    assertContains(joined, "Thrall")
+    assertContains(joined, "Requires Exalted")
+    assertContains(joined, "Deadmines")
+    assertContains(joined, "Arms *")
+
+    GameTooltip = origTooltip
+end)
+
+test("N7: Quick Filter Presets, /fau basket, /fau clearignore, and conditional Auctionator export button", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Presets seam
+    local presets = NS.GetFilterPresets()
+    assertTrue(#presets >= 5)
+    local okApply, applied = NS.ApplyFilterPreset("cheap")
+    assertTrue(okApply and applied.key == "cheap")
+    assertEq(NS.GetOption("canAffordOnly"), true)
+    assertEq(NS.GetOption("maxGold"), 5)
+
+    -- /fau presets command
+    SlashCmdList["FOREVERAUCTIONUPGRADES"]("presets weapons")
+    assertEq(NS.GetOption("includeWeapons"), true)
+    assertEq(NS.GetOption("includeArmor"), false)
+
+    -- Auctionator export button hidden when absent, shown when present
+    Auctionator = nil
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+    assertFalse(NS.UI.exportAuctionatorButton:IsShown())
+
+    local exported = nil
+    Auctionator = {
+        API = {
+            v1 = {
+                MultiSearchExact = function(listName, terms)
+                    exported = { listName = listName, count = #terms }
+                end,
+            },
+        },
+    }
+    NS.ApplyFilterPreset("default")
+    NS.UI.rawListings = {
+        { itemKey = { itemID = 1001, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 10000, auctionID = 301, isEstimate = false },
+    }
+    NS.UI:RefreshResults()
+    assertTrue(NS.UI.exportAuctionatorButton:IsShown())
+    assertTrue(NS.UI.exportAuctionatorButton:IsEnabled())
+    NS.UI.exportAuctionatorButton:GetScript("OnClick")(NS.UI.exportAuctionatorButton)
+    assertTrue(exported ~= nil and exported.count == 1)
+
+    -- /fau basket executes cleanly with active basket plan
+    SlashCmdList["FOREVERAUCTIONUPGRADES"]("basket")
+    assertTrue(NS.UI.rowPool[1].inBasket ~= nil)
+
+    Auctionator = nil
 end)
 
 -- ============================================================================
