@@ -21,8 +21,14 @@ jobs:
         with:
           python-version: "3.x"
 
-      - name: Run Pre-Release Test Suite
+      - name: Install native Lua 5.1
+        run: sudo apt-get update && sudo apt-get install -y lua5.1
+
+      - name: Run Pre-Release Test Suite (Native Lua 5.1)
         run: PYTHONDONTWRITEBYTECODE=1 python3 tests/test_addon.py
+
+      - name: Run Pre-Release Test Suite (Python VM Fallback)
+        run: FAU_FORCE_PYTHON_VM=1 PYTHONDONTWRITEBYTECODE=1 python3 tests/test_addon.py
 
       - name: Package and Publish
         uses: BigWigsMods/packager@v2
