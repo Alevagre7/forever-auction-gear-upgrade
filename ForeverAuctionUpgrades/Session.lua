@@ -398,7 +398,13 @@ function Session:GetStaleFilterHint(currentOpts)
 end
 
 local function buildCompletionStatus(evalStats, resultsCount, rawCount)
-    local status = string.format("%d upgrades found from %d listings", resultsCount, rawCount)
+    local status = string.format(
+        "%d %s found from %d %s",
+        resultsCount,
+        resultsCount == 1 and "upgrade" or "upgrades",
+        rawCount,
+        rawCount == 1 and "listing" or "listings"
+    )
 
     local scanner = getScanner()
     if scanner and type(scanner.GetLastScanStats) == "function" then
@@ -625,10 +631,11 @@ end
 
 local function formatLiveScanStatus()
     local count = #(state.results or {})
+    local upgradeWord = (count == 1) and "upgrade" or "upgrades"
     if state.lastProgressText and state.lastProgressText ~= "" then
-        return string.format("%d upgrades found - %s", count, state.lastProgressText)
+        return string.format("%d %s found - %s", count, upgradeWord, state.lastProgressText)
     end
-    return string.format("%d upgrades found (scanning...)", count)
+    return string.format("%d %s found (scanning...)", count, upgradeWord)
 end
 
 local function applyPartialRefresh()

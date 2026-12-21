@@ -1684,7 +1684,7 @@ test("G4: Progressive streaming (onPartial) renders upgrades live in UI during S
     assertTrue(NS.Scanner:IsScanning(), "Scanner should still be in Stage 2")
     assertEq(#NS.UI.results, 1, "UI must already display Stage 1 upgrade via onPartial while Stage 2 runs")
     assertEq(NS.UI.results[1].itemID, 1001)
-    assertContains(NS.UI.statusMessage, "1 upgrades found", "Live scan status should show streamed upgrade count")
+    assertContains(NS.UI.statusMessage, "1 upgrade found", "Live scan status should show streamed upgrade count")
 
     -- Finish Stage 2 -> both upgrades present
     fireEvent("ITEM_SEARCH_RESULTS_UPDATED", kSuffix)
