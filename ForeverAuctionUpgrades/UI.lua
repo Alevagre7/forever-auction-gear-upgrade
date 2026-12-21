@@ -19,9 +19,9 @@ local QUALITY_OPTIONS = {
 }
 
 local SORT_OPTIONS = {
-    { mode = "PRICE", label = "Cheapest", width = 80 },
-    { mode = "VALUE", label = "Best Value", width = 86 },
-    { mode = "GAIN", label = "Biggest Gain", width = 92 },
+    { mode = "PRICE", label = "Cheapest", width = 70 },
+    { mode = "VALUE", label = "Best Value", width = 76 },
+    { mode = "GAIN", label = "Biggest Gain", width = 84 },
 }
 
 local SCAN_MODE_OPTIONS = {
@@ -608,6 +608,82 @@ function UI:UpdateInfoStrip()
         SafeCall(self.infoStripText, "SetText", "")
         SafeCall(self.infoStrip, "Hide")
     end
+    self:UpdateTableAnchor()
+end
+
+function UI:UpdateTableAnchor()
+    local expanded = (GetOption("showAdvancedFilters") == true)
+    local topAnchor = (expanded and self.advancedPanel) or self.statusBar
+    if not topAnchor then
+        return
+    end
+    if self.infoStrip then
+        SafeCall(self.infoStrip, "ClearAllPoints")
+        SafeCall(self.infoStrip, "SetPoint", "TOPLEFT", topAnchor, "BOTTOMLEFT", 0, -2)
+        SafeCall(self.infoStrip, "SetPoint", "TOPRIGHT", topAnchor, "BOTTOMRIGHT", 0, -2)
+    end
+    if self.tableHeader then
+        SafeCall(self.tableHeader, "ClearAllPoints")
+        local infoShown = self.infoStrip and SafeCall(self.infoStrip, "IsShown")
+        if infoShown then
+            SafeCall(self.tableHeader, "SetPoint", "TOPLEFT", self.infoStrip, "BOTTOMLEFT", 0, -2)
+            SafeCall(self.tableHeader, "SetPoint", "TOPRIGHT", self.infoStrip, "BOTTOMRIGHT", 0, -2)
+        else
+            SafeCall(self.tableHeader, "SetPoint", "TOPLEFT", topAnchor, "BOTTOMLEFT", 0, -2)
+            SafeCall(self.tableHeader, "SetPoint", "TOPRIGHT", topAnchor, "BOTTOMRIGHT", 0, -2)
+        end
+    end
+end
+
+function UI:UpdateAdvancedDrawer()
+    local expanded = (GetOption("showAdvancedFilters") == true)
+    if self.advancedPanel then
+        if expanded then
+            SafeCall(self.advancedPanel, "Show")
+        else
+            SafeCall(self.advancedPanel, "Hide")
+        end
+    end
+    if self.advancedToggleButton then
+        SafeCall(self.advancedToggleButton, "SetText", expanded and "Less -" or "More +")
+    end
+    self:UpdateTableAnchor()
+    return expanded
+end
+
+function UI:ToggleAdvancedDrawer()
+    local nextState = not (GetOption("showAdvancedFilters") == true)
+    SetOption("showAdvancedFilters", nextState)
+    return self:UpdateAdvancedDrawer()
+end
+
+function UI:UpdateSpecLineVisibility(profile)
+    if not profile then
+        profile = select(3, self:GetFLBAndProfile())
+    end
+    local lines = profile and profile.specLines
+    local hasMultiSpec = (type(lines) == "table" and #lines >= 2)
+    if self.specButton then
+        if hasMultiSpec then
+            SafeCall(self.specButton, "Show")
+        else
+            SafeCall(self.specButton, "Hide")
+        end
+    end
+    if self.multiSpecCheck then
+        if hasMultiSpec then
+            SafeCall(self.multiSpecCheck, "Show")
+            if self.multiSpecCheck.label then
+                SafeCall(self.multiSpecCheck.label, "Show")
+            end
+        else
+            SafeCall(self.multiSpecCheck, "Hide")
+            if self.multiSpecCheck.label then
+                SafeCall(self.multiSpecCheck.label, "Hide")
+            end
+        end
+    end
+    return hasMultiSpec
 end
 
 -- ============================================================================
@@ -842,6 +918,7 @@ function UI:UpdateAllFilterButtons(profile)
     for i = 1, #FILTER_ORDER do
         self:UpdateFilterButton(FILTER_ORDER[i], profile)
     end
+    self:UpdateSpecLineVisibility(profile)
 end
 
 function UI:SelectFilterValue(id, value)
@@ -900,20 +977,32 @@ function UI:OpenPresetsDropdown(anchorBtn)
 end
 
 function UI:UpdateSortButtons()
-    if not self.sortButtons then
-        return
-    end
     local activeMode = GetOption("sortMode") or "PRICE"
-    for i = 1, #self.sortButtons do
-        local info = self.sortButtons[i]
-        local isActive = (info.mode == activeMode)
-        if isActive then
-            SafeCall(info.button, "SetText", "|cffffd100" .. info.label .. "|r")
-            SetBackdropSafe(info.highlight, BACKDROP_BOX, 0.25, 0.20, 0.05, 0.55, 0.95, 0.78, 0.15, 0.95)
-            SafeCall(info.highlight, "Show")
-        else
-            SafeCall(info.button, "SetText", info.label)
-            SafeCall(info.highlight, "Hide")
+    if self.sortButtons then
+        for i = 1, #self.sortButtons do
+            local info = self.sortButtons[i]
+            local isActive = (info.mode == activeMode)
+            if isActive then
+                SafeCall(info.button, "SetText", "|cffffd100" .. info.label .. "|r")
+                SetBackdropSafe(info.highlight, BACKDROP_BOX, 0.25, 0.20, 0.05, 0.55, 0.95, 0.78, 0.15, 0.95)
+                SafeCall(info.highlight, "Show")
+            else
+                SafeCall(info.button, "SetText", info.label)
+                SafeCall(info.highlight, "Hide")
+            end
+        end
+    end
+    if self.headerButtons then
+        local sortHeaderIDs = { "buyout", "cpg", "gain" }
+        for i = 1, #sortHeaderIDs do
+            local hdrBtn = self.headerButtons[sortHeaderIDs[i]]
+            if hdrBtn and hdrBtn.label and hdrBtn.baseText then
+                if hdrBtn.sortMode == activeMode then
+                    SafeCall(hdrBtn.label, "SetText", "|cffffd100" .. hdrBtn.baseText .. " *|r")
+                else
+                    SafeCall(hdrBtn.label, "SetText", hdrBtn.baseText)
+                end
+            end
         end
     end
 end
@@ -1006,6 +1095,8 @@ function UI:SyncControlsFromOptions()
 
     self:UpdateLevelInputs(profile)
     self:UpdateSortButtons()
+    self:UpdateSpecLineVisibility(profile)
+    self:UpdateAdvancedDrawer()
     self:UpdateInfoStrip()
     self:UpdateActionButtons()
 end
@@ -1885,23 +1976,23 @@ function UI:BuildFrame()
     self.banner = banner
     self.bannerText = bannerText
 
-    -- Filter Controls Bar (3 rows)
+    -- Primary Controls Bar (compact 2-row everyday-first toolbar)
     local controls = CreateFrame("Frame", nil, panel, "BackdropTemplate")
     SafeCall(controls, "SetPoint", "TOPLEFT", panel, "TOPLEFT", 10, -56)
     SafeCall(controls, "SetPoint", "TOPRIGHT", panel, "TOPRIGHT", -10, -56)
-    SafeCall(controls, "SetHeight", 94)
+    SafeCall(controls, "SetHeight", 64)
     SetBackdropSafe(controls, BACKDROP_BOX, 0.09, 0.09, 0.12, 0.90, 0.30, 0.30, 0.36, 0.9)
     self.controlsFrame = controls
 
-    -- Row 1: Spec | Max Gold | Min Gain | Dedupe
-    self.specButton = CreateDropdownButton(controls, 194, 22, "Spec: Default", function(btn)
-        UI:OpenFilterDropdown("specLine", btn)
+    -- Row 1: Slot | Max Gold | Ahead | Spec (auto-hides when <= 1 spec line)
+    self.slotButton = CreateDropdownButton(controls, 144, 22, "Slot: All Slots", function(btn)
+        UI:OpenFilterDropdown("slotFilter", btn)
     end)
-    SafeCall(self.specButton, "SetPoint", "TOPLEFT", controls, "TOPLEFT", 6, -6)
+    SafeCall(self.slotButton, "SetPoint", "TOPLEFT", controls, "TOPLEFT", 6, -6)
 
     local maxGoldLbl = CreateLabel(controls, "GameFontHighlightSmall", "Max Gold:", "LEFT")
-    SafeCall(maxGoldLbl, "SetPoint", "LEFT", self.specButton, "RIGHT", 8, 0)
-    self.maxGoldEdit = CreateNumericEditBox(controls, 52, 20, 7)
+    SafeCall(maxGoldLbl, "SetPoint", "LEFT", self.slotButton, "RIGHT", 8, 0)
+    self.maxGoldEdit = CreateNumericEditBox(controls, 50, 20, 7)
     SafeCall(self.maxGoldEdit, "SetPoint", "LEFT", maxGoldLbl, "RIGHT", 4, 0)
     local function commitMaxGold(editBox)
         local val = tonumber(SafeCall(editBox, "GetText"))
@@ -1920,9 +2011,146 @@ function UI:BuildFrame()
     end)
     SafeCall(self.maxGoldEdit, "SetScript", "OnEditFocusLost", commitMaxGold)
 
-    local minGainLbl = CreateLabel(controls, "GameFontHighlightSmall", "Min Gain:", "LEFT")
-    SafeCall(minGainLbl, "SetPoint", "LEFT", self.maxGoldEdit, "RIGHT", 8, 0)
-    self.minGainEdit = CreateNumericEditBox(controls, 44, 20, 6)
+    self.lookAheadButton = CreateDropdownButton(controls, 114, 22, "Ahead: +0 lvls", function(btn)
+        UI:OpenFilterDropdown("lookAheadLevels", btn)
+    end)
+    SafeCall(self.lookAheadButton, "SetPoint", "LEFT", self.maxGoldEdit, "RIGHT", 8, 0)
+
+    self.specButton = CreateDropdownButton(controls, 136, 22, "Spec: Default", function(btn)
+        UI:OpenFilterDropdown("specLine", btn)
+    end)
+    SafeCall(self.specButton, "SetPoint", "TOPRIGHT", controls, "TOPRIGHT", -6, -6)
+
+    -- Row 2: Scan Upgrades | Wish List | Cancel | Can Afford | More + / Less -
+    self.scanButton = CreateSmallButton(controls, 106, 22, "Scan Upgrades", function()
+        UI:StartScan()
+    end)
+    SafeCall(self.scanButton, "SetPoint", "TOPLEFT", controls, "TOPLEFT", 6, -34)
+
+    self.wishListButton = CreateSmallButton(controls, 74, 22, "Wish List", function()
+        UI:StartWishListScan()
+    end)
+    SafeCall(self.wishListButton, "SetPoint", "LEFT", self.scanButton, "RIGHT", 4, 0)
+
+    self.cancelButton = CreateSmallButton(controls, 56, 22, "Cancel", function()
+        if NS.Session and type(NS.Session.CancelScan) == "function" then
+            NS.Session:CancelScan()
+        elseif NS.Scanner and NS.Scanner.Cancel then
+            NS.Scanner:Cancel()
+        end
+    end)
+    SafeCall(self.cancelButton, "SetPoint", "LEFT", self.wishListButton, "RIGHT", 4, 0)
+    SafeCall(self.cancelButton, "Hide")
+
+    self.canAffordCheck = CreateCheckOption(controls, "Can Afford", function(checked)
+        SetOption("canAffordOnly", checked)
+        UI:RenderResults()
+    end)
+    SafeCall(self.canAffordCheck, "SetPoint", "TOPLEFT", controls, "TOPLEFT", 256, -35)
+
+    self.advancedToggleButton = CreateSmallButton(controls, 76, 22, "More +", function()
+        UI:ToggleAdvancedDrawer()
+    end)
+    SafeCall(self.advancedToggleButton, "SetPoint", "TOPRIGHT", controls, "TOPRIGHT", -6, -34)
+
+    -- Compact Status Strip (dedicated line directly below controls)
+    local statusBar = CreateFrame("Frame", nil, panel, "BackdropTemplate")
+    SafeCall(statusBar, "SetPoint", "TOPLEFT", controls, "BOTTOMLEFT", 0, -2)
+    SafeCall(statusBar, "SetPoint", "TOPRIGHT", controls, "BOTTOMRIGHT", 0, -2)
+    SafeCall(statusBar, "SetHeight", 18)
+    SetBackdropSafe(statusBar, BACKDROP_BOX, 0.08, 0.08, 0.10, 0.90, 0.28, 0.28, 0.34, 0.9)
+    self.statusBar = statusBar
+
+    self.statusText = CreateLabel(statusBar, "GameFontHighlightSmall", "Open the Auction House to scan", "LEFT")
+    SafeCall(self.statusText, "SetPoint", "LEFT", statusBar, "LEFT", 8, 0)
+    SafeCall(self.statusText, "SetPoint", "RIGHT", statusBar, "RIGHT", -8, 0)
+    SafeCall(self.statusText, "SetWordWrap", false)
+
+    -- Collapsible Advanced Filters Drawer (hidden by default)
+    local advancedPanel = CreateFrame("Frame", nil, panel, "BackdropTemplate")
+    SafeCall(advancedPanel, "SetPoint", "TOPLEFT", statusBar, "BOTTOMLEFT", 0, -2)
+    SafeCall(advancedPanel, "SetPoint", "TOPRIGHT", statusBar, "BOTTOMRIGHT", 0, -2)
+    SafeCall(advancedPanel, "SetHeight", 86)
+    SetBackdropSafe(advancedPanel, BACKDROP_BOX, 0.07, 0.07, 0.10, 0.92, 0.28, 0.28, 0.36, 0.9)
+    SafeCall(advancedPanel, "Hide")
+    self.advancedPanel = advancedPanel
+
+    -- Adv Row 1: Auto Lvl | Min | Max | Quality | Dedupe
+    self.autoLevelCheck = CreateCheckOption(advancedPanel, "Auto Lvl", function(checked)
+        SetOption("autoLevel", checked)
+        UI:UpdateLevelInputs(select(3, UI:GetFLBAndProfile()))
+    end)
+    SafeCall(self.autoLevelCheck, "SetPoint", "TOPLEFT", advancedPanel, "TOPLEFT", 6, -6)
+
+    local minLvlLbl = CreateLabel(advancedPanel, "GameFontHighlightSmall", "Min:", "LEFT")
+    SafeCall(minLvlLbl, "SetPoint", "TOPLEFT", advancedPanel, "TOPLEFT", 84, -11)
+    self.minLevelEdit = CreateNumericEditBox(advancedPanel, 34, 20, 3)
+    SafeCall(self.minLevelEdit, "SetPoint", "LEFT", minLvlLbl, "RIGHT", 4, 0)
+    local function commitMinLevel(editBox)
+        local val = math.floor(tonumber(SafeCall(editBox, "GetText")) or 1)
+        val = math.max(1, math.min(60, val))
+        local currentMax = math.max(1, math.min(60, math.floor(tonumber(GetOption("manualMaxLevel")) or 60)))
+        if val > currentMax then
+            currentMax = val
+            SetOption("manualMaxLevel", currentMax)
+            SafeCall(UI.maxLevelEdit, "SetText", tostring(currentMax))
+        end
+        SetOption("manualMinLevel", val)
+        SafeCall(editBox, "SetText", tostring(val))
+    end
+    SafeCall(self.minLevelEdit, "SetScript", "OnEnterPressed", function(self)
+        SafeCall(self, "ClearFocus")
+        commitMinLevel(self)
+    end)
+    SafeCall(self.minLevelEdit, "SetScript", "OnEditFocusLost", commitMinLevel)
+
+    local maxLvlLbl = CreateLabel(advancedPanel, "GameFontHighlightSmall", "Max:", "LEFT")
+    SafeCall(maxLvlLbl, "SetPoint", "LEFT", self.minLevelEdit, "RIGHT", 6, 0)
+    self.maxLevelEdit = CreateNumericEditBox(advancedPanel, 34, 20, 3)
+    SafeCall(self.maxLevelEdit, "SetPoint", "LEFT", maxLvlLbl, "RIGHT", 4, 0)
+    local function commitMaxLevel(editBox)
+        local val = math.floor(tonumber(SafeCall(editBox, "GetText")) or 60)
+        val = math.max(1, math.min(60, val))
+        local currentMin = math.max(1, math.min(60, math.floor(tonumber(GetOption("manualMinLevel")) or 1)))
+        if val < currentMin then
+            currentMin = val
+            SetOption("manualMinLevel", currentMin)
+            SafeCall(UI.minLevelEdit, "SetText", tostring(currentMin))
+        end
+        SetOption("manualMaxLevel", val)
+        SafeCall(editBox, "SetText", tostring(val))
+    end
+    SafeCall(self.maxLevelEdit, "SetScript", "OnEnterPressed", function(self)
+        SafeCall(self, "ClearFocus")
+        commitMaxLevel(self)
+    end)
+    SafeCall(self.maxLevelEdit, "SetScript", "OnEditFocusLost", commitMaxLevel)
+
+    self.qualityButton = CreateDropdownButton(advancedPanel, 146, 22, "Min: Uncommon+", function(btn)
+        UI:OpenFilterDropdown("minQuality", btn)
+    end)
+    SafeCall(self.qualityButton, "SetPoint", "LEFT", self.maxLevelEdit, "RIGHT", 10, 0)
+
+    self.dedupeCheck = CreateCheckOption(advancedPanel, "Dedupe", function(checked)
+        SetOption("dedupeByItem", checked)
+        UI:RefreshResults()
+    end)
+    SafeCall(self.dedupeCheck, "SetPoint", "LEFT", self.qualityButton, "RIGHT", 10, 0)
+
+    -- Adv Row 2: Mode | Depth | Min Gain | Multi-Spec (auto-hides when <= 1 spec line)
+    self.scanModeButton = CreateDropdownButton(advancedPanel, 128, 22, "Mode: Balanced", function(btn)
+        UI:OpenFilterDropdown("scanMode", btn)
+    end)
+    SafeCall(self.scanModeButton, "SetPoint", "TOPLEFT", advancedPanel, "TOPLEFT", 6, -34)
+
+    self.depthButton = CreateDropdownButton(advancedPanel, 108, 22, "Depth: All", function(btn)
+        UI:OpenFilterDropdown("detailLimit", btn)
+    end)
+    SafeCall(self.depthButton, "SetPoint", "LEFT", self.scanModeButton, "RIGHT", 6, 0)
+
+    local minGainLbl = CreateLabel(advancedPanel, "GameFontHighlightSmall", "Min Gain:", "LEFT")
+    SafeCall(minGainLbl, "SetPoint", "LEFT", self.depthButton, "RIGHT", 10, 0)
+    self.minGainEdit = CreateNumericEditBox(advancedPanel, 46, 20, 6)
     SafeCall(self.minGainEdit, "SetPoint", "LEFT", minGainLbl, "RIGHT", 4, 0)
     local function commitMinGain(editBox)
         local raw = tostring(SafeCall(editBox, "GetText") or "")
@@ -1945,90 +2173,29 @@ function UI:BuildFrame()
     end)
     SafeCall(self.minGainEdit, "SetScript", "OnEditFocusLost", commitMinGain)
 
-    self.dedupeCheck = CreateCheckOption(controls, "Dedupe", function(checked)
-        SetOption("dedupeByItem", checked)
+    self.multiSpecCheck = CreateCheckOption(advancedPanel, "Multi-Spec", function(checked)
+        SetOption("multiSpec", checked)
         UI:RefreshResults()
     end)
-    SafeCall(self.dedupeCheck, "SetPoint", "LEFT", self.minGainEdit, "RIGHT", 8, 0)
+    SafeCall(self.multiSpecCheck, "SetPoint", "LEFT", self.minGainEdit, "RIGHT", 10, 0)
 
-    -- Row 2: Auto Level | Min / Max | Look-Ahead | Quality
-    self.autoLevelCheck = CreateCheckOption(controls, "Auto Lvl", function(checked)
-        SetOption("autoLevel", checked)
-        UI:UpdateLevelInputs(select(3, UI:GetFLBAndProfile()))
+    -- Adv Row 3: Presets | Sort buttons | Send to Auctionator (right-aligned)
+    self.presetsButton = CreateDropdownButton(advancedPanel, 84, 20, "Presets", function(btn)
+        UI:OpenPresetsDropdown(btn)
     end)
-    SafeCall(self.autoLevelCheck, "SetPoint", "TOPLEFT", controls, "TOPLEFT", 6, -34)
+    SafeCall(self.presetsButton, "SetPoint", "TOPLEFT", advancedPanel, "TOPLEFT", 6, -61)
 
-    local minLvlLbl = CreateLabel(controls, "GameFontHighlightSmall", "Min:", "LEFT")
-    SafeCall(minLvlLbl, "SetPoint", "TOPLEFT", controls, "TOPLEFT", 90, -39)
-    self.minLevelEdit = CreateNumericEditBox(controls, 34, 20, 3)
-    SafeCall(self.minLevelEdit, "SetPoint", "LEFT", minLvlLbl, "RIGHT", 4, 0)
-    local function commitMinLevel(editBox)
-        local val = math.floor(tonumber(SafeCall(editBox, "GetText")) or 1)
-        val = math.max(1, math.min(60, val))
-        local currentMax = math.max(1, math.min(60, math.floor(tonumber(GetOption("manualMaxLevel")) or 60)))
-        if val > currentMax then
-            currentMax = val
-            SetOption("manualMaxLevel", currentMax)
-            SafeCall(UI.maxLevelEdit, "SetText", tostring(currentMax))
-        end
-        SetOption("manualMinLevel", val)
-        SafeCall(editBox, "SetText", tostring(val))
-    end
-    SafeCall(self.minLevelEdit, "SetScript", "OnEnterPressed", function(self)
-        SafeCall(self, "ClearFocus")
-        commitMinLevel(self)
-    end)
-    SafeCall(self.minLevelEdit, "SetScript", "OnEditFocusLost", commitMinLevel)
-
-    local maxLvlLbl = CreateLabel(controls, "GameFontHighlightSmall", "Max:", "LEFT")
-    SafeCall(maxLvlLbl, "SetPoint", "LEFT", self.minLevelEdit, "RIGHT", 6, 0)
-    self.maxLevelEdit = CreateNumericEditBox(controls, 34, 20, 3)
-    SafeCall(self.maxLevelEdit, "SetPoint", "LEFT", maxLvlLbl, "RIGHT", 4, 0)
-    local function commitMaxLevel(editBox)
-        local val = math.floor(tonumber(SafeCall(editBox, "GetText")) or 60)
-        val = math.max(1, math.min(60, val))
-        local currentMin = math.max(1, math.min(60, math.floor(tonumber(GetOption("manualMinLevel")) or 1)))
-        if val < currentMin then
-            currentMin = val
-            SetOption("manualMinLevel", currentMin)
-            SafeCall(UI.minLevelEdit, "SetText", tostring(currentMin))
-        end
-        SetOption("manualMaxLevel", val)
-        SafeCall(editBox, "SetText", tostring(val))
-    end
-    SafeCall(self.maxLevelEdit, "SetScript", "OnEnterPressed", function(self)
-        SafeCall(self, "ClearFocus")
-        commitMaxLevel(self)
-    end)
-    SafeCall(self.maxLevelEdit, "SetScript", "OnEditFocusLost", commitMaxLevel)
-
-    self.lookAheadButton = CreateDropdownButton(controls, 114, 22, "Ahead: +0 lvls", function(btn)
-        UI:OpenFilterDropdown("lookAheadLevels", btn)
-    end)
-    SafeCall(self.lookAheadButton, "SetPoint", "LEFT", self.maxLevelEdit, "RIGHT", 10, 0)
-
-    self.qualityButton = CreateDropdownButton(controls, 146, 22, "Min: Uncommon+", function(btn)
-        UI:OpenFilterDropdown("minQuality", btn)
-    end)
-    SafeCall(self.qualityButton, "SetPoint", "LEFT", self.lookAheadButton, "RIGHT", 6, 0)
-
-    -- Row 3: Slot | Sort
-    self.slotButton = CreateDropdownButton(controls, 144, 22, "Slot: All Slots", function(btn)
-        UI:OpenFilterDropdown("slotFilter", btn)
-    end)
-    SafeCall(self.slotButton, "SetPoint", "TOPLEFT", controls, "TOPLEFT", 6, -64)
-
-    local sortLbl = CreateLabel(controls, "GameFontHighlightSmall", "Sort:", "LEFT")
-    SafeCall(sortLbl, "SetPoint", "LEFT", self.slotButton, "RIGHT", 10, 0)
+    local sortLbl = CreateLabel(advancedPanel, "GameFontHighlightSmall", "Sort:", "LEFT")
+    SafeCall(sortLbl, "SetPoint", "LEFT", self.presetsButton, "RIGHT", 8, 0)
 
     self.sortButtons = {}
     local prevAnchor = sortLbl
     for i = 1, #SORT_OPTIONS do
         local opt = SORT_OPTIONS[i]
-        local btn = CreateSmallButton(controls, opt.width, 22, opt.label, function()
+        local btn = CreateSmallButton(advancedPanel, opt.width, 20, opt.label, function()
             UI:SetSortMode(opt.mode)
         end)
-        SafeCall(btn, "SetPoint", "LEFT", prevAnchor, "RIGHT", i == 1 and 6 or 4, 0)
+        SafeCall(btn, "SetPoint", "LEFT", prevAnchor, "RIGHT", i == 1 and 4 or 4, 0)
         local hl = CreateFrame("Frame", nil, btn, "BackdropTemplate")
         SafeCall(hl, "SetAllPoints", btn)
         SafeCall(hl, "Hide")
@@ -2036,63 +2203,7 @@ function UI:BuildFrame()
         prevAnchor = btn
     end
 
-    -- Action & Toolbar Bar
-    local actionBar = CreateFrame("Frame", nil, panel, "BackdropTemplate")
-    SafeCall(actionBar, "SetPoint", "TOPLEFT", controls, "BOTTOMLEFT", 0, -4)
-    SafeCall(actionBar, "SetPoint", "TOPRIGHT", controls, "BOTTOMRIGHT", 0, -4)
-    SafeCall(actionBar, "SetHeight", 72)
-    SetBackdropSafe(actionBar, BACKDROP_BOX, 0.08, 0.08, 0.10, 0.90, 0.28, 0.28, 0.34, 0.9)
-    self.actionBar = actionBar
-
-    self.scanButton = CreateSmallButton(actionBar, 98, 22, "Scan Upgrades", function()
-        UI:StartScan()
-    end)
-    SafeCall(self.scanButton, "SetPoint", "TOPLEFT", actionBar, "TOPLEFT", 6, -5)
-
-    self.wishListButton = CreateSmallButton(actionBar, 66, 22, "Wish List", function()
-        UI:StartWishListScan()
-    end)
-    SafeCall(self.wishListButton, "SetPoint", "LEFT", self.scanButton, "RIGHT", 4, 0)
-
-    self.cancelButton = CreateSmallButton(actionBar, 54, 22, "Cancel", function()
-        if NS.Session and type(NS.Session.CancelScan) == "function" then
-            NS.Session:CancelScan()
-        elseif NS.Scanner and NS.Scanner.Cancel then
-            NS.Scanner:Cancel()
-        end
-    end)
-    SafeCall(self.cancelButton, "SetPoint", "LEFT", self.wishListButton, "RIGHT", 4, 0)
-    SafeCall(self.cancelButton, "Hide")
-
-    self.depthButton = CreateDropdownButton(actionBar, 108, 22, "Depth: All", function(btn)
-        UI:OpenFilterDropdown("detailLimit", btn)
-    end)
-    SafeCall(self.depthButton, "SetPoint", "TOPRIGHT", actionBar, "TOPRIGHT", -6, -5)
-
-    self.scanModeButton = CreateDropdownButton(actionBar, 128, 22, "Mode: Balanced", function(btn)
-        UI:OpenFilterDropdown("scanMode", btn)
-    end)
-    SafeCall(self.scanModeButton, "SetPoint", "RIGHT", self.depthButton, "LEFT", -6, 0)
-
-    -- Toolbar Row 2: Can Afford | Multi-Spec | Presets | Send to Auctionator
-    self.canAffordCheck = CreateCheckOption(actionBar, "Can Afford", function(checked)
-        SetOption("canAffordOnly", checked)
-        UI:RenderResults()
-    end)
-    SafeCall(self.canAffordCheck, "SetPoint", "TOPLEFT", actionBar, "TOPLEFT", 6, -30)
-
-    self.multiSpecCheck = CreateCheckOption(actionBar, "Multi-Spec", function(checked)
-        SetOption("multiSpec", checked)
-        UI:RefreshResults()
-    end)
-    SafeCall(self.multiSpecCheck, "SetPoint", "LEFT", self.canAffordCheck, "RIGHT", 68, 0)
-
-    self.presetsButton = CreateDropdownButton(actionBar, 94, 20, "Presets", function(btn)
-        UI:OpenPresetsDropdown(btn)
-    end)
-    SafeCall(self.presetsButton, "SetPoint", "LEFT", self.multiSpecCheck, "RIGHT", 70, 0)
-
-    self.exportAuctionatorButton = CreateSmallButton(actionBar, 138, 20, "Send to Auctionator", function()
+    self.exportAuctionatorButton = CreateSmallButton(advancedPanel, 138, 20, "Send to Auctionator", function()
         if NS.Session and type(NS.Session.ExportToAuctionator) == "function" then
             local ok, countOrErr = NS.Session:ExportToAuctionator()
             if ok then
@@ -2102,17 +2213,13 @@ function UI:BuildFrame()
             end
         end
     end)
-    SafeCall(self.exportAuctionatorButton, "SetPoint", "TOPRIGHT", actionBar, "TOPRIGHT", -6, -31)
+    SafeCall(self.exportAuctionatorButton, "SetPoint", "TOPRIGHT", advancedPanel, "TOPRIGHT", -6, -61)
     SafeCall(self.exportAuctionatorButton, "Hide")
-
-    self.statusText = CreateLabel(actionBar, "GameFontHighlightSmall", "Open the Auction House to scan", "LEFT")
-    SafeCall(self.statusText, "SetPoint", "BOTTOMLEFT", actionBar, "BOTTOMLEFT", 8, 4)
-    SafeCall(self.statusText, "SetPoint", "BOTTOMRIGHT", actionBar, "BOTTOMRIGHT", -8, 4)
 
     -- Compact Info Strip (stale hint / WL summary / basket plan)
     local infoStrip = CreateFrame("Frame", nil, panel, "BackdropTemplate")
-    SafeCall(infoStrip, "SetPoint", "TOPLEFT", actionBar, "BOTTOMLEFT", 0, -2)
-    SafeCall(infoStrip, "SetPoint", "TOPRIGHT", actionBar, "BOTTOMRIGHT", 0, -2)
+    SafeCall(infoStrip, "SetPoint", "TOPLEFT", statusBar, "BOTTOMLEFT", 0, -2)
+    SafeCall(infoStrip, "SetPoint", "TOPRIGHT", statusBar, "BOTTOMRIGHT", 0, -2)
     SafeCall(infoStrip, "SetHeight", 16)
     SetBackdropSafe(infoStrip, BACKDROP_BOX, 0.10, 0.10, 0.14, 0.85, 0.30, 0.35, 0.45, 0.8)
     local infoStripText = CreateLabel(infoStrip, "GameFontHighlightSmall", "", "LEFT")
@@ -2143,8 +2250,8 @@ function UI:BuildFrame()
 
     -- Results Table Header (clickable sort headers)
     local tableHeader = CreateFrame("Frame", nil, panel, "BackdropTemplate")
-    SafeCall(tableHeader, "SetPoint", "TOPLEFT", actionBar, "BOTTOMLEFT", 0, -20)
-    SafeCall(tableHeader, "SetPoint", "TOPRIGHT", actionBar, "BOTTOMRIGHT", 0, -20)
+    SafeCall(tableHeader, "SetPoint", "TOPLEFT", statusBar, "BOTTOMLEFT", 0, -2)
+    SafeCall(tableHeader, "SetPoint", "TOPRIGHT", statusBar, "BOTTOMRIGHT", 0, -2)
     SafeCall(tableHeader, "SetHeight", 20)
     SetBackdropSafe(tableHeader, BACKDROP_BOX, 0.12, 0.12, 0.16, 0.95, 0.30, 0.30, 0.38, 0.9)
     self.tableHeader = tableHeader
@@ -2167,6 +2274,8 @@ function UI:BuildFrame()
         local lbl = CreateLabel(hdrBtn, "GameFontNormalSmall", col.text, col.justify)
         SafeCall(lbl, "SetAllPoints", hdrBtn)
         hdrBtn.label = lbl
+        hdrBtn.baseText = col.text
+        hdrBtn.sortMode = col.sortMode
         if col.sortMode then
             SafeCall(hdrBtn, "SetScript", "OnClick", function()
                 UI:SetSortMode(col.sortMode)

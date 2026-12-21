@@ -50,6 +50,7 @@ NS.DEFAULTS = {
     reuseReplicate = true,
     wishListBypassFilters = true,
     bargainAlerts = true,
+    showAdvancedFilters = false,
 }
 
 local VALID_SCAN_MODES = {
@@ -509,6 +510,29 @@ function NS.ResolveScanOptions(overrides)
         maxBudgetCopper = math.floor(maxGold * 10000 + 0.5)
     end
 
+    local minGain = nil
+    if ov and ov.minGain ~= nil then
+        minGain = tonumber(ov.minGain)
+    else
+        local optMinGain = NS.GetOption("minGain")
+        if optMinGain ~= nil then
+            minGain = tonumber(optMinGain)
+        end
+    end
+
+    local canAffordOnly = pickOpt(ov, "canAffordOnly", false) and true or false
+    local walletCopper = nil
+    if ov and ov.walletCopper ~= nil then
+        walletCopper = math.max(0, math.floor((tonumber(ov.walletCopper) or 0) + 0.5))
+    elseif canAffordOnly and type(GetMoney) == "function" then
+        walletCopper = math.max(0, math.floor((tonumber(GetMoney()) or 0) + 0.5))
+    end
+    if canAffordOnly and walletCopper and walletCopper > 0 then
+        if maxBudgetCopper <= 0 or walletCopper < maxBudgetCopper then
+            maxBudgetCopper = walletCopper
+        end
+    end
+
     local scanMode
     if ov and (ov.scanMode ~= nil or ov.exactBuyoutsOnly ~= nil or ov.fastScan ~= nil) then
         scanMode = NS.NormalizeScanMode(ov)
@@ -547,6 +571,9 @@ function NS.ResolveScanOptions(overrides)
         slotFilter = pickOpt(ov, "slotFilter", "ALL"),
         searchString = (ov and ov.searchString) or "",
         lookAheadLevels = lookAhead,
+        minGain = minGain,
+        canAffordOnly = canAffordOnly,
+        walletCopper = walletCopper,
     }
 end
 
@@ -748,7 +775,7 @@ local function printDebug()
         local s = NS.Scanner:GetLastScanStats()
         if type(s) == "table" and s.scanMode then
             NS.Print(string.format(
-                "LastScan [%s]: seen=%d (trunc=%s,rep=%s), pruned(slot=%d,key=%d,flb=%d), cacheHits=%d, detail=%d/%d (cand=%d,dropped=%d,skipped=%d), raw=%d",
+                "LastScan [%s]: seen=%d (trunc=%s,rep=%s), pruned(slot=%d,key=%d,flb=%d,down=%d,ign=%d), cacheHits=%d, detail=%d/%d (cand=%d,dropped=%d,skipped=%d), raw=%d",
                 tostring(s.scanMode),
                 tonumber(s.browseTotalSeen) or 0,
                 tostring(s.browseTruncated == true),
@@ -756,6 +783,8 @@ local function printDebug()
                 tonumber(s.prunedBySlot) or 0,
                 tonumber(s.prunedByKeyInfo) or 0,
                 tonumber(s.prunedByFLB) or 0,
+                tonumber(s.prunedByDowngrade) or 0,
+                tonumber(s.prunedByIgnore) or 0,
                 tonumber(s.cacheHits) or 0,
                 tonumber(s.detailInspected) or 0,
                 tonumber(s.detailQueued) or 0,

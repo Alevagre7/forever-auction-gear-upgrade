@@ -9,10 +9,10 @@ local MAX_DETAIL_CANDIDATES = 1000
 local DEFAULT_MAX_DETAIL_QUERIES = 0 -- 0 = All / uncapped (bounded by MAX_DETAIL_CANDIDATES)
 local MAX_DETAIL_PAGES_MULTI = 3
 local MAX_DETAIL_PAGES_DEDUPED = 1
-local PARTIAL_EMIT_INTERVAL = 3
+local PARTIAL_EMIT_INTERVAL = 5
 local RESPONSE_TIMEOUT_SECONDS = 8
-local THROTTLE_RETRY_SECONDS = 1
-local MAX_THROTTLE_RETRIES = 12
+local THROTTLE_RETRY_SECONDS = 0.25
+local MAX_THROTTLE_RETRIES = 48
 local MAX_DROPPED_RETRIES = 2
 
 local function NewScanStats(scanMode)
@@ -23,6 +23,8 @@ local function NewScanStats(scanMode)
         prunedBySlot = 0,
         prunedByKeyInfo = 0,
         prunedByFLB = 0,
+        prunedByDowngrade = 0,
+        prunedByIgnore = 0,
         cacheHits = 0,
         detailCandidates = 0,
         candidatesDropped = 0,
@@ -103,6 +105,7 @@ local state = {
     browsePages = 0,
     budgetCutoffReached = false,
     warnedCandidateCap = false,
+    prefetchedIDs = {},
 
     -- Stage 2 (Detail / WishList / Single)
     detailQueue = nil,
@@ -147,6 +150,7 @@ local function ResetState()
     state.browsePages = 0
     state.budgetCutoffReached = false
     state.warnedCandidateCap = false
+    state.prefetchedIDs = {}
 
     state.detailQueue = nil
     state.detailQueuedSet = nil
@@ -182,6 +186,61 @@ if NS.RegisterCallback then
         Scanner:InvalidatePrePruneCache()
     end)
 end
+
+local function GetEffectiveBudgetCopper(opts)
+    if type(opts) ~= "table" then
+        return 0
+    end
+    local budget = math.max(0, tonumber(opts.maxBudgetCopper) or 0)
+    if opts.canAffordOnly then
+        local wallet = tonumber(opts.walletCopper)
+        if wallet and wallet > 0 then
+            if budget <= 0 or wallet < budget then
+                budget = wallet
+            end
+        end
+    end
+    return budget
+end
+
+local function GetEffectiveMinGain(opts)
+    if type(opts) == "table" and opts.minGain ~= nil then
+        local explicit = tonumber(opts.minGain)
+        if explicit ~= nil then
+            return explicit
+        end
+    end
+    if NS.ItemIntel and type(NS.ItemIntel.GetUpgradeThreshold) == "function" then
+        return NS.ItemIntel:GetUpgradeThreshold()
+    end
+    return 0.05
+end
+
+local function RecordPruneReason(reason)
+    if reason == "downgrade" then
+        lastScanStats.prunedByDowngrade = lastScanStats.prunedByDowngrade + 1
+    else
+        lastScanStats.prunedByFLB = lastScanStats.prunedByFLB + 1
+    end
+end
+
+local function PrefetchItemData(itemID)
+    if not itemID or not state.prefetchedIDs or state.prefetchedIDs[itemID] then
+        return
+    end
+    if NS.ItemIntel and type(NS.ItemIntel.RequestLoadItemData) == "function" then
+        state.prefetchedIDs[itemID] = true
+        NS.ItemIntel:RequestLoadItemData(itemID)
+    end
+end
+
+local NON_GEAR_EQUIP_LOCS = {
+    INVTYPE_NON_EQUIP = true,
+    INVTYPE_NON_EQUIP_IGNORE = true,
+    INVTYPE_BAG = true,
+    INVTYPE_QUIVER = true,
+    INVTYPE_AMMO = true,
+}
 
 local function CopyOpts(opts)
     local copy = {}
@@ -432,7 +491,7 @@ local function CollectCurrentItemSearchResults(eventItemKey)
         numResults = ah.GetNumItemSearchResults(queryKey) or 0
     end
 
-    local maxBudgetCopper = (state.opts and tonumber(state.opts.maxBudgetCopper)) or 0
+    local maxBudgetCopper = GetEffectiveBudgetCopper(state.opts)
     local enforceBudget = (state.mode ~= "SINGLE_DETAIL") and (maxBudgetCopper > 0)
     local wlMinPrice = nil
 
@@ -770,36 +829,52 @@ ProcessNextDetail = function()
     ScheduleThrottledAction("SEND_DETAIL")
 end
 
-local function ShouldPruneByFLB(itemID)
+local function ShouldPruneByFLB(itemID, hasSuffix, minGain)
     if not itemID then
-        return false
+        return false, nil
     end
     if not (NS.ItemIntel and NS.ItemIntel:IsAvailable()) then
-        return false
+        return false, nil
     end
+
+    -- Backward-compatible default: omitted hasSuffix is treated as true so random-suffix
+    -- items are never pruned on negative base gain unless explicitly false.
+    local treatAsSuffix = (hasSuffix ~= false)
 
     local opts = state.opts or {}
     local specLine = tonumber(opts.specLine) or 1
     local lookAhead = tonumber(opts.lookAheadLevels) or 0
     local cacheKey = string.format("%d:%d:%d", itemID, specLine, lookAhead > 0 and 1 or 0)
 
+    local g, loading
     local cached = prePruneGainCache[cacheKey]
     if cached ~= nil then
-        return cached.prune
+        g = cached.gain
+        loading = false
+    else
+        g, loading = NS.ItemIntel:GetGain(itemID, specLine, { fallbackLater = (lookAhead > 0) })
+        -- Only cache definitive (non-loading) responses; keep numeric gain (including negative).
+        if not loading then
+            prePruneGainCache[cacheKey] = {
+                gain = g,
+                prune = (g == nil) and true or false,
+            }
+        end
     end
 
-    local g, loading = NS.ItemIntel:GetGain(itemID, specLine, { fallbackLater = (lookAhead > 0) })
-
-    -- Only prune when FLB definitively returns nil (not loading): non-gear / unworn / excluded by setup.
-    -- Keep numeric gain (including negative) so it is never discarded as a mere boolean.
-    local prune = (g == nil and not loading) and true or false
-    if not loading then
-        prePruneGainCache[cacheKey] = {
-            gain = g,
-            prune = prune,
-        }
+    if loading then
+        return false, nil
     end
-    return prune
+    if g == nil then
+        return true, "flb"
+    end
+    if not treatAsSuffix then
+        local threshold = (minGain ~= nil) and tonumber(minGain) or GetEffectiveMinGain(opts)
+        if type(g) == "number" and g < threshold then
+            return true, "downgrade"
+        end
+    end
+    return false, nil
 end
 
 local function QueueDetailItem(itemKey, minPrice)
@@ -839,11 +914,19 @@ local function ProcessBrowseBatch(batch)
     end
 
     local opts = state.opts or {}
-    local maxBudgetCopper = tonumber(opts.maxBudgetCopper) or 0
+    local effectiveBudgetCopper = GetEffectiveBudgetCopper(opts)
     local scanMode = state.scanMode or "BALANCED"
     local slotFilter = opts.slotFilter
     local hasSlotFilter = type(slotFilter) == "string" and slotFilter ~= "" and slotFilter ~= "ALL"
     local minQuality = tonumber(opts.minQuality)
+    local includeWeapons = (opts.includeWeapons ~= false)
+    local includeArmor = (opts.includeArmor ~= false)
+    local weaponClassID = (Enum and Enum.ItemClass and Enum.ItemClass.Weapon) or 2
+    local armorClassID = (Enum and Enum.ItemClass and Enum.ItemClass.Armor) or 4
+    local minGain = GetEffectiveMinGain(opts)
+    local specLine = tonumber(opts.specLine) or 1
+    local lookAhead = tonumber(opts.lookAheadLevels) or 0
+    local ah = getAH()
 
     for i = 1, #batch do
         local res = batch[i]
@@ -852,23 +935,44 @@ local function ProcessBrowseBatch(batch)
 
         if type(res) == "table" and type(res.itemKey) == "table" and res.itemKey.itemID then
             local price = tonumber(res.minPrice) or 0
-            if maxBudgetCopper > 0 and price > maxBudgetCopper then
-                -- SendBrowseQuery sorts by Price ASC; stop paginating once over budget
+            if effectiveBudgetCopper > 0 and price > effectiveBudgetCopper then
+                -- SendBrowseQuery sorts by Price ASC; stop paginating once over budget/wallet
                 state.budgetCutoffReached = true
             elseif price > 0 then
                 local skip = false
+                local itemID = res.itemKey.itemID
 
-                -- Instant client-side slot pre-pruning (zero cache latency)
-                if hasSlotFilter and NS.ItemIntel and NS.ItemIntel.CanWearOrMatchSlot then
-                    local slotOk = NS.ItemIntel:CanWearOrMatchSlot(res.itemKey.itemID, slotFilter, NS.Char)
-                    if not slotOk then
+                -- Instant ignore pre-pruning (never waste a Stage 2 query on ignored items)
+                if NS.IsItemIgnored and NS.IsItemIgnored(res.itemKey) then
+                    skip = true
+                    lastScanStats.prunedByIgnore = lastScanStats.prunedByIgnore + 1
+                end
+
+                -- Instant client-side slot, equipment & category pre-pruning (zero cache latency)
+                if not skip and NS.ItemIntel and type(NS.ItemIntel.GetInstantInfo) == "function" then
+                    local equipLoc, _, classID = NS.ItemIntel:GetInstantInfo(itemID)
+                    if type(equipLoc) == "string" and NON_GEAR_EQUIP_LOCS[equipLoc] then
+                        skip = true
+                        lastScanStats.prunedByKeyInfo = lastScanStats.prunedByKeyInfo + 1
+                    elseif classID ~= nil and classID ~= weaponClassID and classID ~= armorClassID then
+                        skip = true
+                        lastScanStats.prunedByKeyInfo = lastScanStats.prunedByKeyInfo + 1
+                    elseif classID == weaponClassID and not includeWeapons then
+                        skip = true
+                        lastScanStats.prunedBySlot = lastScanStats.prunedBySlot + 1
+                    elseif classID == armorClassID and not includeArmor then
+                        skip = true
+                        lastScanStats.prunedBySlot = lastScanStats.prunedBySlot + 1
+                    elseif hasSlotFilter and type(equipLoc) == "string" and equipLoc ~= ""
+                        and NS.Char and type(NS.Char.MatchesSlotFilter) == "function"
+                        and not NS.Char:MatchesSlotFilter(equipLoc, slotFilter)
+                    then
                         skip = true
                         lastScanStats.prunedBySlot = lastScanStats.prunedBySlot + 1
                     end
                 end
 
                 -- Instant client-side itemKeyInfo pre-pruning before Stage 2
-                local ah = getAH()
                 if not skip and ah and ah.GetItemKeyInfo then
                     local keyInfo = ah.GetItemKeyInfo(res.itemKey)
                     if type(keyInfo) == "table" then
@@ -884,21 +988,40 @@ local function ProcessBrowseBatch(batch)
 
                 if not skip then
                     local suffix = res.itemKey.itemSuffix
-                    local hasSuffix = suffix and suffix ~= 0
+                    local hasSuffix = (suffix and suffix ~= 0) and true or false
 
                     if scanMode == "EXACT" then
-                        if ShouldPruneByFLB(res.itemKey.itemID) then
-                            lastScanStats.prunedByFLB = lastScanStats.prunedByFLB + 1
+                        local cachedLink = hasSuffix and GetCachedSuffixLink(itemID, res.itemKey.itemLevel, suffix) or nil
+                        if cachedLink then
+                            local pruned = false
+                            if NS.ItemIntel and NS.ItemIntel:IsAvailable() then
+                                local g, loading = NS.ItemIntel:GetGain(cachedLink, specLine, { fallbackLater = (lookAhead > 0) })
+                                if not loading and (g == nil or (type(g) == "number" and g < minGain)) then
+                                    pruned = true
+                                    RecordPruneReason(g == nil and "flb" or "downgrade")
+                                end
+                            end
+                            if not pruned then
+                                PrefetchItemData(itemID)
+                                QueueDetailItem(res.itemKey, price)
+                            end
                         else
-                            QueueDetailItem(res.itemKey, price)
+                            local prune, reason = ShouldPruneByFLB(itemID, hasSuffix, minGain)
+                            if prune then
+                                RecordPruneReason(reason)
+                            else
+                                PrefetchItemData(itemID)
+                                QueueDetailItem(res.itemKey, price)
+                            end
                         end
                     elseif hasSuffix then
-                        local cachedLink = GetCachedSuffixLink(res.itemKey.itemID, res.itemKey.itemLevel, suffix)
+                        local cachedLink = GetCachedSuffixLink(itemID, res.itemKey.itemLevel, suffix)
                         if cachedLink then
                             lastScanStats.cacheHits = lastScanStats.cacheHits + 1
+                            PrefetchItemData(itemID)
                             table.insert(state.rawListings, {
                                 itemKey = res.itemKey,
-                                itemID = res.itemKey.itemID,
+                                itemID = itemID,
                                 itemLink = cachedLink,
                                 buyoutCopper = price,
                                 bidCopper = nil,
@@ -907,16 +1030,19 @@ local function ProcessBrowseBatch(batch)
                                 isEstimate = true,
                             })
                         elseif scanMode ~= "FAST" then
-                            if ShouldPruneByFLB(res.itemKey.itemID) then
-                                lastScanStats.prunedByFLB = lastScanStats.prunedByFLB + 1
+                            local prune, reason = ShouldPruneByFLB(itemID, true, minGain)
+                            if prune then
+                                RecordPruneReason(reason)
                             else
+                                PrefetchItemData(itemID)
                                 QueueDetailItem(res.itemKey, price)
                             end
                         end
                     else
+                        PrefetchItemData(itemID)
                         table.insert(state.rawListings, {
                             itemKey = res.itemKey,
-                            itemID = res.itemKey.itemID,
+                            itemID = itemID,
                             itemLink = nil,
                             buyoutCopper = price,
                             bidCopper = nil,
@@ -1022,9 +1148,8 @@ local function HandleItemSearchResults(eventItemKey)
         lastScanStats.detailInspected = lastScanStats.detailInspected + 1
         lastScanStats.rawCount = state.rawListings and #state.rawListings or 0
         state.detailCompletedSincePartial = state.detailCompletedSincePartial + 1
-        if state.detailCompletedSincePartial >= PARTIAL_EMIT_INTERVAL
-            and state.rawListings
-            and #state.rawListings > state.lastPartialCount then
+        local hasNewListings = state.rawListings and #state.rawListings > state.lastPartialCount
+        if hasNewListings and (state.lastPartialCount == 0 or state.detailCompletedSincePartial >= PARTIAL_EMIT_INTERVAL) then
             NotifyPartial()
             if state.mode == "IDLE" then
                 return
@@ -1136,7 +1261,7 @@ function Scanner:TryReadReplicateSnapshot(opts)
     end
 
     local scanOpts = CopyOpts(opts)
-    local maxBudgetCopper = tonumber(scanOpts.maxBudgetCopper) or 0
+    local maxBudgetCopper = GetEffectiveBudgetCopper(scanOpts)
     local minQuality = tonumber(scanOpts.minQuality)
     local minLevel = tonumber(scanOpts.minLevel)
     local maxLevel = tonumber(scanOpts.maxLevel)
@@ -1199,8 +1324,12 @@ function Scanner:TryReadReplicateSnapshot(opts)
                 end
                 local parsedID, parsedSuffix = parseWishListItemString(link)
                 local suffix = (parsedID == itemId and parsedSuffix) or 0
+                local itemKey = MakeItemKey(itemId, 0, suffix)
+                if suffix ~= 0 and link then
+                    CacheSuffixLink(itemKey, link, 0)
+                end
                 listings[#listings + 1] = {
-                    itemKey = MakeItemKey(itemId, 0, suffix),
+                    itemKey = itemKey,
                     itemID = itemId,
                     itemLink = link,
                     buyoutCopper = buyoutPrice,

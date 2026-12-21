@@ -398,6 +398,9 @@ local function buildCompletionStatus(evalStats, resultsCount, rawCount)
             if (scanStats.cacheHits or 0) > 0 then
                 status = status .. string.format(" (%d cached)", scanStats.cacheHits)
             end
+            if (scanStats.prunedByDowngrade or 0) > 0 then
+                status = status .. string.format(" (%d pruned)", scanStats.prunedByDowngrade)
+            end
             if (scanStats.skippedByCap or 0) > 0 then
                 local queued = scanStats.detailQueued or 0
                 local totalCand = scanStats.detailCandidates or (queued + scanStats.skippedByCap)
@@ -703,6 +706,24 @@ function Session:StartBrowseScan(opts)
     end
 
     local scanOpts = resolveScanOptions(opts)
+    if scanOpts.canAffordOnly and customAdapter and type(customAdapter.GetMoney) == "function"
+        and not (type(opts) == "table" and opts.walletCopper ~= nil)
+    then
+        local wallet = math.max(0, math.floor(getPlayerMoney() + 0.5))
+        local rawBudget
+        if type(opts) == "table" and opts.maxBudgetCopper ~= nil then
+            rawBudget = math.max(0, math.floor((tonumber(opts.maxBudgetCopper) or 0) + 0.5))
+        else
+            local mg = math.max(0, tonumber((type(opts) == "table" and opts.maxGold ~= nil) and opts.maxGold or getOption("maxGold", 0)) or 0)
+            rawBudget = math.floor(mg * 10000 + 0.5)
+        end
+        scanOpts.walletCopper = wallet
+        if wallet > 0 and (rawBudget <= 0 or wallet < rawBudget) then
+            scanOpts.maxBudgetCopper = wallet
+        else
+            scanOpts.maxBudgetCopper = rawBudget
+        end
+    end
     self:CaptureScanFilters(scanOpts)
     state.lastWishListSummary = nil
     state.scanSessionId = state.scanSessionId + 1

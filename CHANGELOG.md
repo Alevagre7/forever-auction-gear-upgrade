@@ -20,7 +20,9 @@ Major architecture deepening, bug-fix, player-feature, and safety/CI release for
   - Passive `TryReadReplicateSnapshot` reuse (zero extra queries when an Auctionator/RXPGuides full scan is already loaded; never calls `ReplicateItems()`).
   - Optional soft `Auctionator.API.v1` market-price deal badge (`vs Market`, age) and `Send to Auctionator` Shopping export button.
   - Session price snapshots (2,000-entry capped) with `Last Scan` price deltas and session-deduped bargain/wish-list chat & sound alerts.
-  - Wallet-aware affordability dimming + `Can Afford` toggle, clickable column headers, visible `Lvl` column, `Shift-Click` chat link / `Ctrl-Click` dress-up modifiers, stale-filter rescan hint strip, smart narrow-screen docking (auto-scale / LEFT / EDGE), and draggable reopen button.
+  - Wallet-aware affordability dimming + `Can Afford` toggle, clickable column headers (active sort highlighted in gold), visible `Lvl` column, `Shift-Click` chat link / `Ctrl-Click` dress-up modifiers, stale-filter rescan hint strip, smart narrow-screen docking (auto-scale / LEFT / EDGE), and draggable reopen button.
+  - Simplified everyday-first 2-row toolbar (`Slot`, `Max Gold`, `Ahead`, `Spec`, `Scan Upgrades`, `Wish List`, `Cancel`, `Can Afford`) with a dedicated status strip and collapsible `More +` / `Less -` advanced drawer (`Auto Lvl`, `Min`/`Max`, `Quality`, `Dedupe`, `Mode`, `Depth`, `Min Gain`, `Multi-Spec`, `Presets`, `Sort`, `Send to Auctionator`); single-spec characters automatically hide `Spec` and `Multi-Spec` controls.
+  - Scan speedups: `Exact` mode Stage 1 non-suffix and cached-suffix downgrade pruning, `Can Afford` wallet budget early-stop, pre-Stage-2 ignore pruning, parallel Stage 1 `RequestLoadItemData` prefetching, passive replicate `SuffixCache` warming, immediate first-result streaming emit, and faster `0.25s` throttle recovery.
 
 ### Fixed
 - **`FLB.UPGRADE_GAIN` Dead-Code Override:** Defaulted `minGain` to `nil` so `Evaluator.lua` inherits `FLB.UPGRADE_GAIN` through `UI:BuildEvalOptions()`.

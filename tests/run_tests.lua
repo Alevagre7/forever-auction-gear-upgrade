@@ -3578,6 +3578,278 @@ test("N7: Quick Filter Presets, /fau basket, /fau clearignore, and conditional A
 end)
 
 -- ============================================================================
+-- O. v0.2.0 Polish: Simplified Drawer UI, Scan Speedups & Sort Highlights
+-- ============================================================================
+
+test("O1: Simplified UI & collapsible drawer (default collapsed, ToggleAdvancedDrawer re-anchors, auto-hide single-spec)", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+
+    -- Default collapsed state
+    assertFalse(NS.GetOption("showAdvancedFilters"), "showAdvancedFilters must default to false")
+    assertEq(NS.UI.controlsFrame:GetHeight(), 64, "Primary controls bar must be compact 64px")
+    assertEq(NS.UI.statusBar:GetHeight(), 18, "Dedicated status strip must be 18px")
+    assertEq(NS.UI.advancedPanel:GetHeight(), 86, "Advanced drawer must be 86px")
+    assertFalse(NS.UI.advancedPanel:IsShown(), "advancedPanel must be hidden by default")
+    assertEq(NS.UI.advancedToggleButton:GetText(), "More +", "Closed toggle must read 'More +'")
+    assertFalse(string.find(NS.UI.advancedToggleButton:GetText(), " v", 1, true) ~= nil, "Toggle must NOT contain literal ' v'")
+
+    -- infoStrip anchors beneath statusBar when collapsed
+    assertTrue(#NS.UI.infoStrip._points >= 1)
+    assertEq(NS.UI.infoStrip._points[1][2], NS.UI.statusBar, "infoStrip must anchor to statusBar when drawer collapsed")
+
+    -- Toggle open: shows advancedPanel, updates text, persists option, re-anchors infoStrip beneath advancedPanel
+    local opened = NS.UI:ToggleAdvancedDrawer()
+    assertTrue(opened)
+    assertTrue(NS.GetOption("showAdvancedFilters"))
+    assertTrue(NS.UI.advancedPanel:IsShown())
+    assertEq(NS.UI.advancedToggleButton:GetText(), "Less -")
+    assertEq(NS.UI.infoStrip._points[1][2], NS.UI.advancedPanel, "infoStrip must anchor to advancedPanel when drawer expanded")
+
+    -- Toggle button OnClick closes drawer again
+    NS.UI.advancedToggleButton:GetScript("OnClick")(NS.UI.advancedToggleButton)
+    assertFalse(NS.GetOption("showAdvancedFilters"))
+    assertFalse(NS.UI.advancedPanel:IsShown())
+    assertEq(NS.UI.advancedToggleButton:GetText(), "More +")
+    assertEq(NS.UI.infoStrip._points[1][2], NS.UI.statusBar, "infoStrip must re-anchor back to statusBar when collapsed")
+
+    -- Default mock has 2 spec lines -> specButton & multiSpecCheck shown
+    assertTrue(NS.UI.specButton:IsShown(), "specButton must show when >= 2 spec lines")
+    assertTrue(NS.UI.multiSpecCheck:IsShown(), "multiSpecCheck must show when >= 2 spec lines")
+    assertTrue(NS.UI.multiSpecCheck.label:IsShown(), "multiSpecCheck label must show when >= 2 spec lines")
+
+    -- Single spec line -> specButton & multiSpecCheck auto-hide
+    Mock.flbSpecLines = { { spec = "Arms", setup = "2H", label = "Arms (2H)" } }
+    NS.UI:SyncControlsFromOptions()
+    assertFalse(NS.UI.specButton:IsShown(), "specButton must auto-hide when <= 1 spec line")
+    assertFalse(NS.UI.multiSpecCheck:IsShown(), "multiSpecCheck must auto-hide when <= 1 spec line")
+    assertFalse(NS.UI.multiSpecCheck.label:IsShown(), "multiSpecCheck label must auto-hide when <= 1 spec line")
+
+    -- Restore 2 spec lines -> both reappear
+    Mock.flbSpecLines = {
+        { spec = "Arms", setup = "2H", label = "Arms (2H)" },
+        { spec = "Protection", setup = "1H+Shield", label = "Protection (1H+Shield)" },
+    }
+    NS.UI:UpdateAllFilterButtons()
+    assertTrue(NS.UI.specButton:IsShown(), "specButton must reappear when >= 2 spec lines")
+    assertTrue(NS.UI.multiSpecCheck:IsShown(), "multiSpecCheck must reappear when >= 2 spec lines")
+end)
+
+test("O2: Exact mode Stage 1 non-suffix downgrade pruning keeps wearable random-suffix items", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    Mock.flbGains[4001] = nil                          -- nil (unwearable/non-gear) -> pruned by FLB
+    Mock.flbGains[4002] = { gain = -15.0, score = 1 }  -- negative base gain WITH suffix -> KEPT!
+
+    Mock.browseResults = {
+        { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, minPrice = 10000, totalQuantity = 1 },   -- non-suffix upgrade (+2.0) -> KEPT
+        { itemKey = { itemID = 1006, itemLevel = 35, itemSuffix = 0 }, minPrice = 5000, totalQuantity = 1 },    -- non-suffix downgrade (-1.2) -> PRUNED
+        { itemKey = { itemID = 1007, itemLevel = 40, itemSuffix = 0 }, minPrice = 6000, totalQuantity = 1 },    -- non-suffix below minGain (0.02 < 0.05) -> PRUNED
+        { itemKey = { itemID = 4002, itemLevel = 40, itemSuffix = 702 }, minPrice = 7000, totalQuantity = 1 },  -- wearable suffix with negative base gain -> KEPT!
+        { itemKey = { itemID = 4001, itemLevel = 40, itemSuffix = 701 }, minPrice = 8000, totalQuantity = 1 },  -- nil-gain suffix -> PRUNED by FLB
+    }
+    Mock.hasFullBrowse = true
+
+    NS.Scanner:StartBrowseScan({ scanMode = "EXACT", minGain = 0.05 }, nil, function() end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+
+    -- Drain Stage 2 queue (cheapest-first: 4002 at 7000, then 1001 at 10000)
+    local guard = 0
+    while NS.Scanner:IsScanning() and guard < 10 do
+        guard = guard + 1
+        local lastQ = Mock.searchQueries[#Mock.searchQueries]
+        fireEvent("ITEM_SEARCH_RESULTS_UPDATED", lastQ and lastQ.itemKey)
+    end
+    assertFalse(NS.Scanner:IsScanning(), "EXACT scan should complete after draining Stage 2 queue")
+
+    local queuedIDs = {}
+    for i = 1, #Mock.searchQueries do
+        queuedIDs[Mock.searchQueries[i].itemKey.itemID] = true
+    end
+    assertTrue(queuedIDs[1001], "Non-suffix upgrade 1001 must enter Stage 2 in EXACT mode")
+    assertTrue(queuedIDs[4002], "Wearable random-suffix item 4002 must NOT be pruned on negative base gain")
+    assertFalse(queuedIDs[1006], "Non-suffix downgrade 1006 must be pruned before Stage 2")
+    assertFalse(queuedIDs[1007], "Non-suffix sub-threshold 1007 must be pruned before Stage 2")
+    assertFalse(queuedIDs[4001], "Nil-gain suffix 4001 must be pruned by FLB")
+
+    local st = NS.Scanner:GetLastScanStats()
+    assertEq(st.detailQueued, 2, "Only 1001 and 4002 should enter Stage 2")
+    assertEq(st.prunedByDowngrade, 2, "1006 and 1007 must increment prunedByDowngrade")
+    assertEq(st.prunedByFLB, 1, "4001 must increment prunedByFLB")
+end)
+
+test("O3: Exact cached-suffix downgrade pruning, ignored-item pruning, and Can Afford wallet early-stop", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Seed SuffixCache with a downgrade suffix link (gain=-2.0) and an upgrade suffix link (gain=+6.0)
+    local kBadSuffix = { itemID = 1002, itemLevel = 44, itemSuffix = 801 }
+    local kGoodSuffix = { itemID = 1002, itemLevel = 44, itemSuffix = 802 }
+    local badLink = "|cff0070dd|Hitem:1002::::::801::40:::::|h[Breastplate of the Whale]|h|r"
+    local goodLink = "|cff0070dd|Hitem:1002::::::802::40:::::|h[Breastplate of the Tiger]|h|r"
+    NS.SuffixCache:Set(kBadSuffix, badLink)
+    NS.SuffixCache:Set(kGoodSuffix, goodLink)
+
+    local origGetGain = ForeverLevelingBiS_API.GetGain
+    ForeverLevelingBiS_API.GetGain = function(linkOrID, line, opts)
+        if linkOrID == badLink then return -2.0, false end
+        if linkOrID == goodLink then return 6.0, false end
+        return origGetGain(linkOrID, line, opts)
+    end
+    NS.ItemIntel:InvalidateCache()
+    NS.Scanner:InvalidatePrePruneCache()
+
+    -- Ignore item 1003
+    local kIgnored = { itemID = 1003, itemLevel = 45, itemSuffix = 0 }
+    NS.IgnoreItem(kIgnored, false)
+
+    Mock.browseResults = {
+        { itemKey = kBadSuffix, minPrice = 10000, totalQuantity = 1 },                                       -- cached downgrade -> pruned
+        { itemKey = kIgnored, minPrice = 12000, totalQuantity = 1 },                                         -- ignored -> pruned
+        { itemKey = kGoodSuffix, minPrice = 15000, totalQuantity = 1 },                                      -- cached upgrade -> queued in EXACT
+        { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, minPrice = 30000, totalQuantity = 1 }, -- over wallet (25000) -> early stop!
+    }
+    Mock.hasFullBrowse = false -- verify wallet early-stop prevents pagination
+
+    local origMoney = GetMoney
+    GetMoney = function() return 25000 end
+    NS.SetOption("canAffordOnly", true)
+    local scanOpts = NS.ResolveScanOptions({ scanMode = "EXACT", maxBudgetCopper = 50000 })
+    assertTrue(scanOpts.canAffordOnly)
+    assertEq(scanOpts.walletCopper, 25000)
+
+    NS.Scanner:StartBrowseScan(scanOpts, nil, function() end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+
+    assertEq(Mock.moreBrowseRequests, 0, "Wallet early-stop must halt Stage 1 pagination when minPrice > walletCopper")
+    assertEq(#Mock.searchQueries, 1, "Only cached-upgrade 1002:802 within wallet should enter Stage 2")
+    assertEq(Mock.searchQueries[1].itemKey.itemSuffix, 802)
+
+    local st = NS.Scanner:GetLastScanStats()
+    assertEq(st.prunedByDowngrade, 1, "Cached downgrade suffix must increment prunedByDowngrade")
+    assertEq(st.prunedByIgnore, 1, "Ignored item must increment prunedByIgnore")
+
+    NS.Scanner:Cancel()
+    GetMoney = origMoney
+end)
+
+test("O4: Stage 1 parallel metadata prefetch deduping, replicate SuffixCache warming, and immediate first partial emit", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- 1) Parallel RequestLoadItemData prefetch deduped per unique itemID
+    local kA = { itemID = 1002, itemLevel = 44, itemSuffix = 901 }
+    local kB = { itemID = 1002, itemLevel = 44, itemSuffix = 902 }
+    Mock.browseResults = {
+        { itemKey = kA, minPrice = 10000, totalQuantity = 1 },
+        { itemKey = kB, minPrice = 11000, totalQuantity = 1 },
+        { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, minPrice = 12000, totalQuantity = 1 },
+    }
+    Mock.hasFullBrowse = true
+    Mock.requestedItemLoads = {}
+    Mock.itemSearchResults["1002:901"] = {
+        { itemKey = kA, itemLink = "|cff0070dd|Hitem:1002::::::901::40:::::|h[BP 901]|h|r", buyoutAmount = 10000, auctionID = 1, quantity = 1 },
+    }
+    Mock.itemSearchResults["1002:902"] = {
+        { itemKey = kB, itemLink = "|cff0070dd|Hitem:1002::::::902::40:::::|h[BP 902]|h|r", buyoutAmount = 11000, auctionID = 2, quantity = 1 },
+    }
+
+    local partialCounts = {}
+    -- Test immediate first-result partial emit when Stage 1 produces NO fast-path items (only 1002 suffixes)
+    Mock.browseResults = {
+        { itemKey = kA, minPrice = 10000, totalQuantity = 1 },
+        { itemKey = kB, minPrice = 11000, totalQuantity = 1 },
+    }
+    NS.Scanner:StartBrowseScan({ scanMode = "BALANCED" }, nil, function() end, function(partial)
+        partialCounts[#partialCounts + 1] = #partial
+    end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+
+    -- Verify prefetch deduped itemID 1002 to a single RequestLoadItemData call
+    local loadsFor1002 = 0
+    for i = 1, #Mock.requestedItemLoads do
+        if Mock.requestedItemLoads[i] == 1002 then
+            loadsFor1002 = loadsFor1002 + 1
+        end
+    end
+    assertEq(loadsFor1002, 1, "Stage 1 prefetch must dedupe RequestLoadItemData per unique itemID")
+    assertEq(#partialCounts, 0, "No partial emitted before first upgrade is found")
+
+    -- Delivering first Stage 2 suffix result must emit partial IMMEDIATELY (not wait for 5!)
+    fireEvent("ITEM_SEARCH_RESULTS_UPDATED", kA)
+    assertEq(#partialCounts, 1, "First discovered upgrade must trigger immediate onPartial emit")
+    assertEq(partialCounts[1], 1)
+    NS.Scanner:Cancel()
+
+    -- 2) TryReadReplicateSnapshot warms NS.SuffixCache for suffix ~= 0 items
+    local repSuffixLink = "|cff0070dd|Hitem:1002::::::654::40:::::|h[Replicate Tiger]|h|r"
+    local repItems = {
+        { name = "Replicate Tiger", count = 1, quality = 3, level = 40, buyout = 15000, bid = 10000, saleStatus = 0, itemID = 1002, link = repSuffixLink },
+    }
+    NS.Scanner:SetAdapter({
+        GetNumReplicateItems = function() return #repItems end,
+        GetReplicateItemInfo = function(idx)
+            local r = repItems[idx + 1]
+            return r.name, nil, r.count, r.quality, true, r.level, nil, 0, 0, r.buyout, r.bid, nil, nil, nil, nil, r.saleStatus, r.itemID, true
+        end,
+        GetReplicateItemLink = function(idx) return repItems[idx + 1].link end,
+    })
+    NS.SuffixCache:Clear()
+    local repRes = NS.Scanner:TryReadReplicateSnapshot({ minQuality = 2, minLevel = 30, maxLevel = 45 })
+    assertEq(#repRes, 1)
+    assertEq(NS.SuffixCache:Get({ itemID = 1002, itemLevel = 0, itemSuffix = 654 }), repSuffixLink, "TryReadReplicateSnapshot must warm SuffixCache for suffix ~= 0 links")
+    NS.Scanner:ResetAdapter()
+end)
+
+test("O5: Active column-header sort highlight (PRICE/VALUE/GAIN) and Basket pluralization (1 item vs 2 items)", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+
+    -- Default PRICE highlights Buyout header in gold
+    assertEq(NS.UI.headerButtons.buyout.label:GetText(), "|cffffd100Buyout *|r")
+    assertEq(NS.UI.headerButtons.cpg.label:GetText(), "g/pt")
+    assertEq(NS.UI.headerButtons.gain.label:GetText(), "+Gain")
+
+    -- VALUE highlights g/pt header
+    NS.UI:SetSortMode("VALUE")
+    assertEq(NS.UI.headerButtons.buyout.label:GetText(), "Buyout")
+    assertEq(NS.UI.headerButtons.cpg.label:GetText(), "|cffffd100g/pt *|r")
+    assertEq(NS.UI.headerButtons.gain.label:GetText(), "+Gain")
+
+    -- GAIN highlights +Gain header
+    NS.UI:SetSortMode("GAIN")
+    assertEq(NS.UI.headerButtons.buyout.label:GetText(), "Buyout")
+    assertEq(NS.UI.headerButtons.cpg.label:GetText(), "g/pt")
+    assertEq(NS.UI.headerButtons.gain.label:GetText(), "|cffffd100+Gain *|r")
+
+    -- Basket pluralization: 1 item (singular)
+    NS.SetOption("maxGold", 5)
+    NS.UI.rawListings = {
+        { itemKey = { itemID = 1001, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 10000, auctionID = 1, isEstimate = false },
+    }
+    NS.UI:RefreshResults()
+    assertTrue(NS.UI.infoStrip:IsShown(), "infoStrip must show when basket has 1 item")
+    assertContains(NS.UI.infoStripText:GetText(), "Basket: 1 item ", "Singular basket must say '1 item'")
+    assertFalse(string.find(NS.UI.infoStripText:GetText(), "1 items", 1, true) ~= nil, "Singular basket must NOT say '1 items'")
+
+    -- Basket pluralization: 2 items (plural)
+    NS.UI.rawListings = {
+        { itemKey = { itemID = 1001, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 10000, auctionID = 1, isEstimate = false },
+        { itemKey = { itemID = 1002, itemSuffix = 0 }, itemID = 1002, buyoutCopper = 20000, auctionID = 2, isEstimate = false },
+    }
+    NS.UI:RefreshResults()
+    assertTrue(NS.UI.infoStrip:IsShown(), "infoStrip must show when basket has 2 items")
+    assertContains(NS.UI.infoStripText:GetText(), "Basket: 2 items ", "Plural basket must say '2 items'")
+end)
+
+-- ============================================================================
 -- Summary
 -- ============================================================================
 
