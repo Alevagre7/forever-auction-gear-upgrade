@@ -3536,7 +3536,7 @@ test("N7: Quick Filter Presets, /fau basket, /fau clearignore, and conditional A
     assertTrue(#presets >= 5)
     local okApply, applied = NS.ApplyFilterPreset("cheap")
     assertTrue(okApply and applied.key == "cheap")
-    assertEq(NS.GetOption("canAffordOnly"), true)
+    assertEq(NS.GetOption("canAffordOnly"), false)
     assertEq(NS.GetOption("maxGold"), 5)
 
     -- /fau presets command
@@ -3847,6 +3847,61 @@ test("O5: Active column-header sort highlight (PRICE/VALUE/GAIN) and Basket plur
     NS.UI:RefreshResults()
     assertTrue(NS.UI.infoStrip:IsShown(), "infoStrip must show when basket has 2 items")
     assertContains(NS.UI.infoStripText:GetText(), "Basket: 2 items ", "Plural basket must say '2 items'")
+end)
+
+test("O6: Can Afford and Max Gold are mutually exclusive (wallet overrides Max Gold & disables input)", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local origMoney = GetMoney
+    GetMoney = function() return 120000 end -- 12g wallet
+
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+
+    NS.SetOption("maxGold", 5) -- 5g Max Gold
+    NS.SetOption("canAffordOnly", false)
+    NS.UI:SyncControlsFromOptions()
+    assertTrue(NS.UI.maxGoldEdit:IsEnabled(), "Max Gold input must be enabled when Can Afford is off")
+
+    local evalOff = NS.ResolveEvalOptions()
+    assertEq(evalOff.maxBudgetCopper, 50000, "Max Gold (5g) drives eval budget when Can Afford is off")
+    local scanOff = NS.ResolveScanOptions()
+    assertEq(scanOff.maxBudgetCopper, 50000, "Max Gold (5g) drives scan budget when Can Afford is off")
+
+    -- Feed a 8g upgrade (between 5g Max Gold and 12g wallet)
+    NS.UI.rawListings = {
+        { itemKey = { itemID = 1001, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 80000, auctionID = 1, isEstimate = false },
+    }
+    NS.UI:RefreshResults()
+    assertEq(NS.UI.activeRowCount, 0, "8g item must be filtered out when Max Gold=5g and Can Afford is off")
+
+    -- Check Can Afford: wallet (12g) overrides Max Gold (5g) and disables Max Gold input
+    NS.UI.canAffordCheck:SetChecked(true)
+    NS.UI.canAffordCheck:GetScript("OnClick")(NS.UI.canAffordCheck)
+    assertEq(NS.GetOption("canAffordOnly"), true)
+    assertFalse(NS.UI.maxGoldEdit:IsEnabled(), "Max Gold input must be disabled when Can Afford is on")
+    assertEq(NS.ResolveEvalOptions().maxBudgetCopper, 120000, "Wallet (12g) drives eval budget when Can Afford is on")
+    assertEq(NS.ResolveScanOptions().maxBudgetCopper, 120000, "Wallet (12g) drives scan budget when Can Afford is on")
+    assertEq(NS.UI.activeRowCount, 1, "8g item MUST show when Can Afford is on with 12g wallet (ignoring Max Gold=5g)")
+
+    -- Stale-filter hint warns when toggling Can Afford widens effective budget
+    NS.Session:CaptureScanFilters({ maxGold = 5, canAffordOnly = false, maxBudgetCopper = 50000 })
+    local hint = NS.Session:GetStaleFilterHint()
+    assertTrue(hint ~= nil and string.find(hint, "budget", 1, true) ~= nil, "Expected budget stale-filter hint when Can Afford widens cap")
+
+    -- Uncheck Can Afford: Max Gold (5g) takes back over and re-enables input
+    NS.UI.canAffordCheck:SetChecked(false)
+    NS.UI.canAffordCheck:GetScript("OnClick")(NS.UI.canAffordCheck)
+    assertTrue(NS.UI.maxGoldEdit:IsEnabled(), "Max Gold input must re-enable when Can Afford is unchecked")
+    assertEq(NS.UI.activeRowCount, 0, "8g item must hide again when Max Gold=5g resumes")
+
+    -- When wallet (2.5g) is lower than Max Gold (5g), Can Afford uses wallet (2.5g)
+    GetMoney = function() return 25000 end
+    NS.SetOption("canAffordOnly", true)
+    assertEq(NS.ResolveScanOptions().maxBudgetCopper, 25000, "Lower wallet (2.5g) drives scan budget when Can Afford is on")
+
+    GetMoney = origMoney
 end)
 
 -- ============================================================================

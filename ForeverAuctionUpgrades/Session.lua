@@ -328,6 +328,8 @@ function Session:CaptureScanFilters(scanOpts)
         minLevel = tonumber(opts.minLevel) or 1,
         maxLevel = tonumber(opts.maxLevel) or 60,
         maxGold = tonumber(opts.maxGold) or 0,
+        canAffordOnly = opts.canAffordOnly and true or false,
+        maxBudgetCopper = tonumber(opts.maxBudgetCopper) or 0,
         specLine = tonumber(opts.specLine) or 1,
         scanMode = opts.scanMode or getOption("scanMode", "BALANCED"),
     }
@@ -363,10 +365,20 @@ function Session:GetStaleFilterHint(currentOpts)
         reasons[#reasons + 1] = "level range"
     end
 
-    local curMaxGold = tonumber(cur.maxGold) or 0
-    local prevMaxGold = prev.maxGold or 0
-    if (prevMaxGold > 0 and (curMaxGold == 0 or curMaxGold > prevMaxGold)) then
-        reasons[#reasons + 1] = "max gold"
+    local curCanAfford = cur.canAffordOnly and true or false
+    local prevCanAfford = prev.canAffordOnly and true or false
+    local curBudget = tonumber(cur.maxBudgetCopper) or 0
+    local prevBudget = tonumber(prev.maxBudgetCopper) or 0
+    if curCanAfford ~= prevCanAfford then
+        if prevBudget > 0 and (curBudget == 0 or curBudget > prevBudget) then
+            reasons[#reasons + 1] = "budget"
+        end
+    else
+        local curMaxGold = tonumber(cur.maxGold) or 0
+        local prevMaxGold = prev.maxGold or 0
+        if prevMaxGold > 0 and (curMaxGold == 0 or curMaxGold > prevMaxGold) then
+            reasons[#reasons + 1] = "max gold"
+        end
     end
 
     local curSpec = tonumber(cur.specLine) or 1
@@ -710,19 +722,8 @@ function Session:StartBrowseScan(opts)
         and not (type(opts) == "table" and opts.walletCopper ~= nil)
     then
         local wallet = math.max(0, math.floor(getPlayerMoney() + 0.5))
-        local rawBudget
-        if type(opts) == "table" and opts.maxBudgetCopper ~= nil then
-            rawBudget = math.max(0, math.floor((tonumber(opts.maxBudgetCopper) or 0) + 0.5))
-        else
-            local mg = math.max(0, tonumber((type(opts) == "table" and opts.maxGold ~= nil) and opts.maxGold or getOption("maxGold", 0)) or 0)
-            rawBudget = math.floor(mg * 10000 + 0.5)
-        end
         scanOpts.walletCopper = wallet
-        if wallet > 0 and (rawBudget <= 0 or wallet < rawBudget) then
-            scanOpts.maxBudgetCopper = wallet
-        else
-            scanOpts.maxBudgetCopper = rawBudget
-        end
+        scanOpts.maxBudgetCopper = wallet
     end
     self:CaptureScanFilters(scanOpts)
     state.lastWishListSummary = nil

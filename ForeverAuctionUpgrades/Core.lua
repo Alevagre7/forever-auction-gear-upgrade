@@ -124,12 +124,12 @@ local FILTER_PRESETS = {
     {
         key = "cheap",
         label = "Cheap Now",
-        description = "Affordable upgrades up to 5g usable right now.",
+        description = "Upgrades up to 5g usable right now.",
         options = {
             lookAheadLevels = 0,
             minLevelOffset = 8,
             maxGold = 5,
-            canAffordOnly = true,
+            canAffordOnly = false,
             includeWeapons = true,
             includeArmor = true,
         },
@@ -527,10 +527,8 @@ function NS.ResolveScanOptions(overrides)
     elseif canAffordOnly and type(GetMoney) == "function" then
         walletCopper = math.max(0, math.floor((tonumber(GetMoney()) or 0) + 0.5))
     end
-    if canAffordOnly and walletCopper and walletCopper > 0 then
-        if maxBudgetCopper <= 0 or walletCopper < maxBudgetCopper then
-            maxBudgetCopper = walletCopper
-        end
+    if canAffordOnly then
+        maxBudgetCopper = walletCopper or 0
     end
 
     local scanMode
@@ -602,8 +600,18 @@ function NS.ResolveEvalOptions(overrides)
         includeLater = lookAhead > 0
     end
 
+    local canAffordOnly = pickOpt(ov, "canAffordOnly", false) and true or false
+    local walletCopper = nil
+    if ov and ov.walletCopper ~= nil then
+        walletCopper = math.max(0, math.floor((tonumber(ov.walletCopper) or 0) + 0.5))
+    elseif canAffordOnly and type(GetMoney) == "function" then
+        walletCopper = math.max(0, math.floor((tonumber(GetMoney()) or 0) + 0.5))
+    end
+
     local maxBudgetCopper
-    if ov and ov.maxBudgetCopper ~= nil then
+    if canAffordOnly then
+        maxBudgetCopper = walletCopper or 0
+    elseif ov and ov.maxBudgetCopper ~= nil then
         maxBudgetCopper = math.max(0, math.floor((tonumber(ov.maxBudgetCopper) or 0) + 0.5))
     else
         maxBudgetCopper = math.floor(maxGold * 10000 + 0.5)
@@ -618,6 +626,8 @@ function NS.ResolveEvalOptions(overrides)
         sortMode = string.upper(tostring(pickOpt(ov, "sortMode", "PRICE"))),
         dedupeByItem = pickOpt(ov, "dedupeByItem", true) ~= false,
         maxBudgetCopper = maxBudgetCopper,
+        canAffordOnly = canAffordOnly,
+        walletCopper = walletCopper,
     }
 end
 

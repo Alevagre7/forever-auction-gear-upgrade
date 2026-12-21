@@ -1007,6 +1007,23 @@ function UI:UpdateSortButtons()
     end
 end
 
+function UI:UpdateBudgetInputs()
+    local canAffordOnly = GetOption("canAffordOnly") == true
+    if self.maxGoldEdit then
+        if canAffordOnly then
+            SafeCall(self.maxGoldEdit, "ClearFocus")
+            SafeCall(self.maxGoldEdit, "SetEnabled", false)
+            SafeCall(self.maxGoldEdit, "SetAlpha", 0.45)
+        else
+            SafeCall(self.maxGoldEdit, "SetEnabled", true)
+            SafeCall(self.maxGoldEdit, "SetAlpha", 1.0)
+        end
+    end
+    if self.maxGoldLbl then
+        SafeCall(self.maxGoldLbl, "SetAlpha", canAffordOnly and 0.45 or 1.0)
+    end
+end
+
 function UI:UpdateLevelInputs(profile)
     local autoLevel = GetOption("autoLevel") ~= false
     if self.autoLevelCheck then
@@ -1093,6 +1110,7 @@ function UI:SyncControlsFromOptions()
         SafeCall(self.multiSpecCheck, "SetChecked", GetOption("multiSpec") == true)
     end
 
+    self:UpdateBudgetInputs()
     self:UpdateLevelInputs(profile)
     self:UpdateSortButtons()
     self:UpdateSpecLineVisibility(profile)
@@ -1992,6 +2010,7 @@ function UI:BuildFrame()
 
     local maxGoldLbl = CreateLabel(controls, "GameFontHighlightSmall", "Max Gold:", "LEFT")
     SafeCall(maxGoldLbl, "SetPoint", "LEFT", self.slotButton, "RIGHT", 8, 0)
+    self.maxGoldLbl = maxGoldLbl
     self.maxGoldEdit = CreateNumericEditBox(controls, 50, 20, 7)
     SafeCall(self.maxGoldEdit, "SetPoint", "LEFT", maxGoldLbl, "RIGHT", 4, 0)
     local function commitMaxGold(editBox)
@@ -2044,7 +2063,9 @@ function UI:BuildFrame()
 
     self.canAffordCheck = CreateCheckOption(controls, "Can Afford", function(checked)
         SetOption("canAffordOnly", checked)
-        UI:RenderResults()
+        UI:UpdateBudgetInputs()
+        UI:UpdateInfoStrip()
+        UI:RefreshResults()
     end)
     SafeCall(self.canAffordCheck, "SetPoint", "TOPLEFT", controls, "TOPLEFT", 256, -35)
 

@@ -191,16 +191,14 @@ local function GetEffectiveBudgetCopper(opts)
     if type(opts) ~= "table" then
         return 0
     end
-    local budget = math.max(0, tonumber(opts.maxBudgetCopper) or 0)
     if opts.canAffordOnly then
         local wallet = tonumber(opts.walletCopper)
         if wallet and wallet > 0 then
-            if budget <= 0 or wallet < budget then
-                budget = wallet
-            end
+            return wallet
         end
+        return 0
     end
-    return budget
+    return math.max(0, tonumber(opts.maxBudgetCopper) or 0)
 end
 
 local function GetEffectiveMinGain(opts)
