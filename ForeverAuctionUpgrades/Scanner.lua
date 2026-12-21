@@ -19,19 +19,73 @@ local function NewScanStats(scanMode)
     return {
         scanMode = scanMode or "BALANCED",
         browseTotalSeen = 0,
+        browseTruncated = false,
         prunedBySlot = 0,
         prunedByKeyInfo = 0,
         prunedByFLB = 0,
         cacheHits = 0,
         detailCandidates = 0,
+        candidatesDropped = 0,
         detailQueued = 0,
         detailInspected = 0,
         skippedByCap = 0,
         rawCount = 0,
+        replicateUsed = false,
     }
 end
 
 local lastScanStats = NewScanStats("BALANCED")
+local lastWishListSummary = nil
+local prePruneGainCache = {}
+local customAdapter = nil
+
+local function getAH()
+    if customAdapter and customAdapter.C_AuctionHouse then
+        return customAdapter.C_AuctionHouse
+    end
+    return C_AuctionHouse
+end
+
+local function getTimer()
+    if customAdapter and customAdapter.C_Timer then
+        return customAdapter.C_Timer
+    end
+    return C_Timer
+end
+
+local function getCreateFrame()
+    if customAdapter and customAdapter.CreateFrame then
+        return customAdapter.CreateFrame
+    end
+    return CreateFrame
+end
+
+local function parseWishListItemString(itemString)
+    if type(itemString) ~= "string" or itemString == "" then
+        return nil, 0
+    end
+    local itemStr = itemString:match("|H(item:[^|]+)|h") or itemString:match("^(item:[^|]+)$")
+    if not itemStr then
+        return nil, 0
+    end
+    local fields = {}
+    local pos = 1
+    while true do
+        local colon = itemStr:find(":", pos, true)
+        if not colon then
+            fields[#fields + 1] = itemStr:sub(pos)
+            break
+        end
+        fields[#fields + 1] = itemStr:sub(pos, colon - 1)
+        pos = colon + 1
+    end
+    local id = tonumber(fields[2])
+    local suffix = tonumber(fields[8]) or 0
+    if id and id > 0 then
+        return math.floor(id), math.floor(suffix)
+    end
+    return nil, 0
+end
 
 local state = {
     mode = "IDLE", -- "IDLE", "BROWSE", "DETAIL", "SINGLE_DETAIL"
@@ -48,16 +102,19 @@ local state = {
     browseTotalSeen = 0,
     browsePages = 0,
     budgetCutoffReached = false,
-    flbPruneCache = nil,
+    warnedCandidateCap = false,
 
     -- Stage 2 (Detail / WishList / Single)
     detailQueue = nil,
     detailQueuedSet = nil,
     detailIndex = 0,
     currentItemKey = nil,
+    currentDetailEntry = nil,
     detailPageCount = 0,
     detailCompletedSincePartial = 0,
     lastPartialCount = 0,
+    wishListSummary = nil,
+    wishListBudgetCopper = 0,
 
     -- Throttle & stall guards
     pendingAction = nil, -- "SEND_BROWSE", "MORE_BROWSE", "SEND_DETAIL", "MORE_DETAIL"
@@ -89,20 +146,41 @@ local function ResetState()
     state.browseTotalSeen = 0
     state.browsePages = 0
     state.budgetCutoffReached = false
-    state.flbPruneCache = nil
+    state.warnedCandidateCap = false
 
     state.detailQueue = nil
     state.detailQueuedSet = nil
     state.detailIndex = 0
     state.currentItemKey = nil
+    state.currentDetailEntry = nil
     state.detailPageCount = 0
     state.detailCompletedSincePartial = 0
     state.lastPartialCount = 0
+    state.wishListSummary = nil
+    state.wishListBudgetCopper = 0
 
     state.pendingAction = nil
     state.lastSentAction = nil
     state.droppedRetries = 0
     state.throttleRetries = 0
+end
+
+function Scanner:SetAdapter(adapter)
+    customAdapter = adapter
+end
+
+function Scanner:ResetAdapter()
+    customAdapter = nil
+end
+
+function Scanner:InvalidatePrePruneCache()
+    prePruneGainCache = {}
+end
+
+if NS.RegisterCallback then
+    NS.RegisterCallback("FLB_CHANGED", function()
+        Scanner:InvalidatePrePruneCache()
+    end)
 end
 
 local function CopyOpts(opts)
@@ -178,21 +256,23 @@ local function ItemKeysMatch(a, b)
     return true
 end
 
-local function MakeItemKey(itemID)
-    if C_AuctionHouse and C_AuctionHouse.MakeItemKey then
-        return C_AuctionHouse.MakeItemKey(itemID)
+local function MakeItemKey(itemID, itemLevel, itemSuffix)
+    local ah = getAH()
+    if ah and ah.MakeItemKey then
+        return ah.MakeItemKey(itemID, itemLevel, itemSuffix)
     end
     return {
         itemID = itemID,
-        itemLevel = 0,
-        itemSuffix = 0,
+        itemLevel = itemLevel or 0,
+        itemSuffix = itemSuffix or 0,
         battlePetSpeciesID = 0,
     }
 end
 
 local function IsThrottleReady()
-    if C_AuctionHouse and C_AuctionHouse.IsThrottledMessageSystemReady then
-        return C_AuctionHouse.IsThrottledMessageSystemReady() and true or false
+    local ah = getAH()
+    if ah and ah.IsThrottledMessageSystemReady then
+        return ah.IsThrottledMessageSystemReady() and true or false
     end
     return true
 end
@@ -334,12 +414,13 @@ local function BuildBrowseQuery(opts)
 end
 
 local function ScheduleAsyncTimer(delaySeconds, callback)
-    if not (C_Timer and C_Timer.After) then
+    local timer = getTimer()
+    if not (timer and timer.After) then
         return
     end
     -- Guard against synchronous mock implementations of C_Timer.After
     local inCall = true
-    C_Timer.After(delaySeconds, function()
+    timer.After(delaySeconds, function()
         if inCall then
             return
         end
@@ -349,22 +430,24 @@ local function ScheduleAsyncTimer(delaySeconds, callback)
 end
 
 local function CollectCurrentItemSearchResults(eventItemKey)
-    if not C_AuctionHouse or not C_AuctionHouse.GetNumItemSearchResults or not C_AuctionHouse.GetItemSearchResultInfo then
+    local ah = getAH()
+    if not ah or not ah.GetNumItemSearchResults or not ah.GetItemSearchResultInfo then
         return
     end
 
     local queryKey = state.currentItemKey
-    local numResults = queryKey and (C_AuctionHouse.GetNumItemSearchResults(queryKey) or 0) or 0
+    local numResults = queryKey and (ah.GetNumItemSearchResults(queryKey) or 0) or 0
     if numResults == 0 and eventItemKey and eventItemKey ~= queryKey then
         queryKey = eventItemKey
-        numResults = C_AuctionHouse.GetNumItemSearchResults(queryKey) or 0
+        numResults = ah.GetNumItemSearchResults(queryKey) or 0
     end
 
     local maxBudgetCopper = (state.opts and tonumber(state.opts.maxBudgetCopper)) or 0
     local enforceBudget = (state.mode ~= "SINGLE_DETAIL") and (maxBudgetCopper > 0)
+    local wlMinPrice = nil
 
     for i = 1, numResults do
-        local info = C_AuctionHouse.GetItemSearchResultInfo(queryKey, i)
+        local info = ah.GetItemSearchResultInfo(queryKey, i)
         if type(info) == "table" then
             local listingKey = info.itemKey or state.currentItemKey or queryKey
             local cacheKeySource = listingKey
@@ -378,18 +461,35 @@ local function CollectCurrentItemSearchResults(eventItemKey)
             CacheSuffixLink(cacheKeySource, info.itemLink, fallbackLevel)
 
             local buyout = tonumber(info.buyoutAmount) or 0
-            if buyout > 0 and (not enforceBudget or buyout <= maxBudgetCopper) then
-                table.insert(state.rawListings, {
-                    itemKey = listingKey,
-                    itemID = listingKey and listingKey.itemID or nil,
-                    itemLink = info.itemLink,
-                    buyoutCopper = buyout,
-                    bidCopper = info.bidAmount,
-                    auctionID = info.auctionID,
-                    quantity = info.quantity or 1,
-                    isEstimate = false,
-                })
+            if buyout > 0 then
+                if not wlMinPrice or buyout < wlMinPrice then
+                    wlMinPrice = buyout
+                end
+                if not enforceBudget or buyout <= maxBudgetCopper then
+                    table.insert(state.rawListings, {
+                        itemKey = listingKey,
+                        itemID = listingKey and listingKey.itemID or nil,
+                        itemLink = info.itemLink,
+                        buyoutCopper = buyout,
+                        bidCopper = info.bidAmount,
+                        auctionID = info.auctionID,
+                        quantity = info.quantity or 1,
+                        isEstimate = false,
+                    })
+                end
             end
+        end
+    end
+
+    if state.scanMode == "WISHLIST" and state.currentDetailEntry and state.currentDetailEntry.summaryEntry then
+        local se = state.currentDetailEntry.summaryEntry
+        se.minPrice = wlMinPrice
+        if wlMinPrice == nil then
+            se.status = "notListed"
+        elseif state.wishListBudgetCopper > 0 and wlMinPrice > state.wishListBudgetCopper then
+            se.status = "overBudget"
+        else
+            se.status = "listed"
         end
     end
 end
@@ -405,6 +505,35 @@ local function SortListingsByBuyout(listings)
     end)
 end
 
+local function copyWishListSummary(summary)
+    if type(summary) ~= "table" then
+        return nil
+    end
+    local entries = {}
+    if type(summary.entries) == "table" then
+        for i = 1, #summary.entries do
+            local src = summary.entries[i]
+            entries[i] = {
+                itemKey = src.itemKey,
+                itemID = src.itemID,
+                itemString = src.itemString,
+                listName = src.listName,
+                isAccount = src.isAccount,
+                addedBy = src.addedBy,
+                status = src.status,
+                minPrice = src.minPrice,
+            }
+        end
+    end
+    return {
+        total = summary.total or #entries,
+        listed = summary.listed or 0,
+        overBudget = summary.overBudget or 0,
+        notListed = summary.notListed or 0,
+        entries = entries,
+    }
+end
+
 FinishScan = function(aborted)
     if state.mode == "IDLE" then
         return
@@ -413,9 +542,29 @@ FinishScan = function(aborted)
     local cb = state.onComplete
     local results = state.rawListings or {}
     local wasSingle = (state.mode == "SINGLE_DETAIL")
+    local wlSummary = nil
 
     if not wasSingle then
         lastScanStats.rawCount = #results
+    end
+
+    if state.scanMode == "WISHLIST" and state.wishListSummary then
+        local summary = state.wishListSummary
+        summary.listed = 0
+        summary.overBudget = 0
+        summary.notListed = 0
+        for i = 1, #summary.entries do
+            local st = summary.entries[i].status
+            if st == "listed" then
+                summary.listed = summary.listed + 1
+            elseif st == "overBudget" then
+                summary.overBudget = summary.overBudget + 1
+            else
+                summary.notListed = summary.notListed + 1
+            end
+        end
+        lastWishListSummary = summary
+        wlSummary = copyWishListSummary(summary)
     end
 
     if wasSingle and not aborted then
@@ -425,7 +574,7 @@ FinishScan = function(aborted)
     ResetState()
 
     if type(cb) == "function" then
-        cb(results, aborted and true or false)
+        cb(results, aborted and true or false, wlSummary)
     end
 end
 
@@ -556,7 +705,8 @@ ExecutePendingAction = function()
         return
     end
 
-    if not C_AuctionHouse then
+    local ah = getAH()
+    if not ah then
         FinishScan(true)
         return
     end
@@ -569,28 +719,28 @@ ExecutePendingAction = function()
     ArmResponseTimeout()
 
     if action == "SEND_BROWSE" then
-        if C_AuctionHouse.SendBrowseQuery then
-            C_AuctionHouse.SendBrowseQuery(state.browseQuery)
+        if ah.SendBrowseQuery then
+            ah.SendBrowseQuery(state.browseQuery)
         else
             FinishScan(true)
         end
     elseif action == "MORE_BROWSE" then
-        if C_AuctionHouse.RequestMoreBrowseResults then
-            C_AuctionHouse.RequestMoreBrowseResults()
+        if ah.RequestMoreBrowseResults then
+            ah.RequestMoreBrowseResults()
         else
             TransitionToDetailOrFinish()
         end
     elseif action == "SEND_DETAIL" then
-        if C_AuctionHouse.SendSearchQuery then
-            C_AuctionHouse.SendSearchQuery(state.currentItemKey, BuildDetailSorts(), false)
+        if ah.SendSearchQuery then
+            ah.SendSearchQuery(state.currentItemKey, BuildDetailSorts(), false)
         elseif state.mode == "DETAIL" then
             ProcessNextDetail()
         else
             FinishScan(true)
         end
     elseif action == "MORE_DETAIL" then
-        if C_AuctionHouse.RequestMoreItemSearchResults then
-            C_AuctionHouse.RequestMoreItemSearchResults(state.currentItemKey)
+        if ah.RequestMoreItemSearchResults then
+            ah.RequestMoreItemSearchResults(state.currentItemKey)
         else
             CollectCurrentItemSearchResults(state.currentItemKey)
             if state.mode == "SINGLE_DETAIL" then
@@ -616,6 +766,7 @@ ProcessNextDetail = function()
     end
 
     local entry = state.detailQueue[state.detailIndex]
+    state.currentDetailEntry = (type(entry) == "table") and entry or nil
     state.currentItemKey = (type(entry) == "table" and entry.itemKey) or entry
     state.detailPageCount = 0
     state.droppedRetries = 0
@@ -633,10 +784,6 @@ local function ShouldPruneByFLB(itemID)
     if not itemID then
         return false
     end
-    if state.flbPruneCache and state.flbPruneCache[itemID] ~= nil then
-        return state.flbPruneCache[itemID]
-    end
-
     if not (NS.ItemIntel and NS.ItemIntel:IsAvailable()) then
         return false
     end
@@ -644,14 +791,23 @@ local function ShouldPruneByFLB(itemID)
     local opts = state.opts or {}
     local specLine = tonumber(opts.specLine) or 1
     local lookAhead = tonumber(opts.lookAheadLevels) or 0
+    local cacheKey = string.format("%d:%d:%d", itemID, specLine, lookAhead > 0 and 1 or 0)
+
+    local cached = prePruneGainCache[cacheKey]
+    if cached ~= nil then
+        return cached.prune
+    end
 
     local g, loading = NS.ItemIntel:GetGain(itemID, specLine, { fallbackLater = (lookAhead > 0) })
 
     -- Only prune when FLB definitively returns nil (not loading): non-gear / unworn / excluded by setup.
-    -- Keep any numeric gain (including negative) or loading==true so random-suffix items are never dropped.
+    -- Keep numeric gain (including negative) so it is never discarded as a mere boolean.
     local prune = (g == nil and not loading) and true or false
-    if state.flbPruneCache then
-        state.flbPruneCache[itemID] = prune
+    if not loading then
+        prePruneGainCache[cacheKey] = {
+            gain = g,
+            prune = prune,
+        }
     end
     return prune
 end
@@ -673,6 +829,17 @@ local function QueueDetailItem(itemKey, minPrice)
         }
         state.detailQueuedSet[sig] = entry
         table.insert(state.detailQueue, entry)
+    else
+        lastScanStats.candidatesDropped = lastScanStats.candidatesDropped + 1
+        if not state.warnedCandidateCap then
+            state.warnedCandidateCap = true
+            if type(NS.Print) == "function" then
+                NS.Print(string.format(
+                    "Scan candidate cap (%d) reached; narrow filters or lower budget to inspect all items.",
+                    MAX_DETAIL_CANDIDATES
+                ))
+            end
+        end
     end
 end
 
@@ -711,8 +878,9 @@ local function ProcessBrowseBatch(batch)
                 end
 
                 -- Instant client-side itemKeyInfo pre-pruning before Stage 2
-                if not skip and C_AuctionHouse and C_AuctionHouse.GetItemKeyInfo then
-                    local keyInfo = C_AuctionHouse.GetItemKeyInfo(res.itemKey)
+                local ah = getAH()
+                if not skip and ah and ah.GetItemKeyInfo then
+                    local keyInfo = ah.GetItemKeyInfo(res.itemKey)
                     if type(keyInfo) == "table" then
                         if keyInfo.isEquipment == false then
                             skip = true
@@ -784,13 +952,14 @@ local function HandleBrowseResults(addedResults)
     state.droppedRetries = 0
     state.browsePages = state.browsePages + 1
 
+    local ah = getAH()
     if type(addedResults) == "table" then
         if #addedResults > 0 then
             ProcessBrowseBatch(addedResults)
             state.browseProcessedCount = state.browseProcessedCount + #addedResults
         end
-    elseif C_AuctionHouse and C_AuctionHouse.GetBrowseResults then
-        local allResults = C_AuctionHouse.GetBrowseResults() or {}
+    elseif ah and ah.GetBrowseResults then
+        local allResults = ah.GetBrowseResults() or {}
         if #allResults > state.browseProcessedCount then
             local slice = {}
             for i = state.browseProcessedCount + 1, #allResults do
@@ -804,12 +973,17 @@ local function HandleBrowseResults(addedResults)
     NotifyProgress("Browsing Auction House...", state.browseTotalSeen, 0)
 
     local hasFull = true
-    if C_AuctionHouse and C_AuctionHouse.HasFullBrowseResults then
-        hasFull = C_AuctionHouse.HasFullBrowseResults() and true or false
+    if ah and ah.HasFullBrowseResults then
+        hasFull = ah.HasFullBrowseResults() and true or false
     end
 
-    if not hasFull and not state.budgetCutoffReached and C_AuctionHouse and C_AuctionHouse.RequestMoreBrowseResults and state.browsePages < MAX_BROWSE_PAGES then
-        ScheduleThrottledAction("MORE_BROWSE")
+    if not hasFull and not state.budgetCutoffReached and ah and ah.RequestMoreBrowseResults then
+        if state.browsePages < MAX_BROWSE_PAGES then
+            ScheduleThrottledAction("MORE_BROWSE")
+        else
+            lastScanStats.browseTruncated = true
+            TransitionToDetailOrFinish()
+        end
     else
         TransitionToDetailOrFinish()
     end
@@ -836,14 +1010,15 @@ local function HandleItemSearchResults(eventItemKey)
     state.lastSentAction = nil
     state.droppedRetries = 0
 
+    local ah = getAH()
     local hasFull = true
-    if C_AuctionHouse and C_AuctionHouse.HasFullItemSearchResults then
+    if ah and ah.HasFullItemSearchResults then
         local keyForCheck = state.currentItemKey or eventItemKey
-        hasFull = C_AuctionHouse.HasFullItemSearchResults(keyForCheck) and true or false
+        hasFull = ah.HasFullItemSearchResults(keyForCheck) and true or false
     end
 
     local maxPages = GetMaxDetailPages()
-    if not hasFull and C_AuctionHouse and C_AuctionHouse.RequestMoreItemSearchResults and (state.detailPageCount + 1) < maxPages then
+    if not hasFull and ah and ah.RequestMoreItemSearchResults and (state.detailPageCount + 1) < maxPages then
         state.detailPageCount = state.detailPageCount + 1
         ScheduleThrottledAction("MORE_DETAIL")
         return
@@ -905,10 +1080,11 @@ local function OnEvent(_, event, arg1)
 end
 
 local function EnsureEventFrame()
-    if eventFrame or not CreateFrame then
+    local cf = getCreateFrame()
+    if eventFrame or not cf then
         return
     end
-    eventFrame = CreateFrame("Frame")
+    eventFrame = cf("Frame")
     eventFrame:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
     eventFrame:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_ADDED")
     eventFrame:RegisterEvent("AUCTION_HOUSE_BROWSE_FAILURE")
@@ -921,6 +1097,10 @@ local function EnsureEventFrame()
 end
 
 EnsureEventFrame()
+
+function Scanner:HandleEvent(event, arg1)
+    OnEvent(nil, event, arg1)
+end
 
 function Scanner:ClearCache()
     if NS.SuffixCache and type(NS.SuffixCache.Clear) == "function" then
@@ -939,6 +1119,117 @@ function Scanner:GetLastScanStats()
     return copy
 end
 
+function Scanner:GetLastWishListSummary()
+    return copyWishListSummary(lastWishListSummary)
+end
+
+function Scanner:TryReadReplicateSnapshot(opts)
+    local ah = getAH()
+    local getNum = (customAdapter and customAdapter.GetNumReplicateItems)
+        or (ah and ah.GetNumReplicateItems)
+        or GetNumReplicateItems
+    local getInfo = (customAdapter and customAdapter.GetReplicateItemInfo)
+        or (ah and ah.GetReplicateItemInfo)
+        or GetReplicateItemInfo
+    local getLink = (customAdapter and customAdapter.GetReplicateItemLink)
+        or (ah and ah.GetReplicateItemLink)
+        or GetReplicateItemLink
+
+    if type(getNum) ~= "function" or type(getInfo) ~= "function" then
+        return nil, "replicate_unavailable"
+    end
+
+    local okNum, numItems = pcall(getNum)
+    numItems = okNum and tonumber(numItems) or 0
+    if not numItems or numItems <= 0 then
+        return nil, "replicate_empty"
+    end
+
+    local scanOpts = CopyOpts(opts)
+    local maxBudgetCopper = tonumber(scanOpts.maxBudgetCopper) or 0
+    local minQuality = tonumber(scanOpts.minQuality)
+    local minLevel = tonumber(scanOpts.minLevel)
+    local maxLevel = tonumber(scanOpts.maxLevel)
+    local slotFilter = scanOpts.slotFilter
+    local hasSlotFilter = type(slotFilter) == "string" and slotFilter ~= "" and slotFilter ~= "ALL"
+
+    local allowedClassSub = nil
+    if NS.Char and type(NS.Char.GetBrowseClassFilters) == "function" then
+        local profile = NS.Char.GetPlayerProfile and NS.Char:GetPlayerProfile() or nil
+        local classFile = profile and profile.classFile
+        local includeWeapons = scanOpts.includeWeapons ~= false
+        local includeArmor = scanOpts.includeArmor ~= false
+        local classFilters = NS.Char:GetBrowseClassFilters(classFile, includeWeapons, includeArmor, slotFilter, maxLevel)
+        if type(classFilters) == "table" and #classFilters > 0 then
+            allowedClassSub = {}
+            for i = 1, #classFilters do
+                local cf = classFilters[i]
+                local cKey = tostring(cf.classID) .. ":" .. tostring(cf.subClassID)
+                allowedClassSub[cKey] = true
+            end
+        end
+    end
+
+    local listings = {}
+    for idx = 0, numItems - 1 do
+        local ok, _, _, count, quality, _, level, _, _, _, buyoutPrice, bidAmount, _, _, _, _, saleStatus, itemId = pcall(getInfo, idx)
+        if ok and itemId and tonumber(buyoutPrice) and buyoutPrice > 0 and saleStatus ~= 1 then
+            local skip = false
+            if maxBudgetCopper > 0 and buyoutPrice > maxBudgetCopper then
+                skip = true
+            elseif minQuality and type(quality) == "number" and quality < minQuality then
+                skip = true
+            elseif minLevel and type(level) == "number" and level > 0 and level < minLevel then
+                skip = true
+            elseif maxLevel and type(level) == "number" and level > 0 and level > maxLevel then
+                skip = true
+            end
+
+            if not skip and NS.ItemIntel and type(NS.ItemIntel.GetInstantInfo) == "function" then
+                local equipLoc, _, classID, subClassID = NS.ItemIntel:GetInstantInfo(itemId)
+                if hasSlotFilter and type(equipLoc) == "string" and equipLoc ~= "" and NS.Char and NS.Char.MatchesSlotFilter then
+                    if not NS.Char:MatchesSlotFilter(equipLoc, slotFilter) then
+                        skip = true
+                    end
+                end
+                if not skip and allowedClassSub and classID ~= nil and subClassID ~= nil then
+                    if not allowedClassSub[tostring(classID) .. ":" .. tostring(subClassID)] then
+                        skip = true
+                    end
+                end
+            end
+
+            if not skip then
+                local link = nil
+                if type(getLink) == "function" then
+                    local okLink, l = pcall(getLink, idx)
+                    if okLink and type(l) == "string" and l ~= "" then
+                        link = l
+                    end
+                end
+                local parsedID, parsedSuffix = parseWishListItemString(link)
+                local suffix = (parsedID == itemId and parsedSuffix) or 0
+                listings[#listings + 1] = {
+                    itemKey = MakeItemKey(itemId, 0, suffix),
+                    itemID = itemId,
+                    itemLink = link,
+                    buyoutCopper = buyoutPrice,
+                    bidCopper = bidAmount,
+                    quantity = count or 1,
+                    isEstimate = false,
+                    fromReplicate = true,
+                }
+            end
+        end
+    end
+
+    return listings, {
+        totalReplicate = numItems,
+        matched = #listings,
+        source = "replicate",
+    }
+end
+
 function Scanner:IsScanning()
     return state.mode ~= "IDLE"
 end
@@ -953,7 +1244,8 @@ end
 function Scanner:StartBrowseScan(opts, onProgress, onComplete, onPartial)
     EnsureEventFrame()
 
-    if not C_AuctionHouse or not C_AuctionHouse.SendBrowseQuery then
+    local ah = getAH()
+    if not ah or not ah.SendBrowseQuery then
         return false, "Auction House API unavailable"
     end
 
@@ -969,6 +1261,7 @@ function Scanner:StartBrowseScan(opts, onProgress, onComplete, onPartial)
     local scanMode = NS.NormalizeScanMode(scanOpts)
     local query = BuildBrowseQuery(scanOpts)
 
+    ResetState()
     lastScanStats = NewScanStats(scanMode)
 
     state.mode = "BROWSE"
@@ -978,26 +1271,9 @@ function Scanner:StartBrowseScan(opts, onProgress, onComplete, onPartial)
     state.onComplete = onComplete
     state.onPartial = onPartial
     state.rawListings = {}
-
     state.browseQuery = query
-    state.browseProcessedCount = 0
-    state.browseTotalSeen = 0
-    state.browsePages = 0
-    state.budgetCutoffReached = false
-    state.flbPruneCache = {}
-
     state.detailQueue = {}
     state.detailQueuedSet = {}
-    state.detailIndex = 0
-    state.currentItemKey = nil
-    state.detailPageCount = 0
-    state.detailCompletedSincePartial = 0
-    state.lastPartialCount = 0
-
-    state.pendingAction = nil
-    state.lastSentAction = nil
-    state.droppedRetries = 0
-    state.throttleRetries = 0
 
     NotifyProgress("Browsing Auction House...", 0, 0)
     ScheduleThrottledAction("SEND_BROWSE")
@@ -1008,7 +1284,8 @@ end
 function Scanner:StartWishListScan(opts, onProgress, onComplete, onPartial)
     EnsureEventFrame()
 
-    if not C_AuctionHouse or not C_AuctionHouse.SendSearchQuery then
+    local ah = getAH()
+    if not ah or not ah.SendSearchQuery then
         return false, "Auction House API unavailable"
     end
 
@@ -1023,19 +1300,45 @@ function Scanner:StartWishListScan(opts, onProgress, onComplete, onPartial)
     NS.ItemIntel:InvalidateWishList()
     local wishList = NS.ItemIntel:GetWishListEntries()
     local detailQueue = {}
-    local seenIDs = {}
+    local seenKeys = {}
+    local summaryEntries = {}
 
     if type(wishList) == "table" then
         for i = 1, #wishList do
             local entry = wishList[i]
             local id = type(entry) == "table" and tonumber(entry.itemID) or tonumber(entry)
-            if id and id > 0 and not seenIDs[id] then
-                seenIDs[id] = true
-                table.insert(detailQueue, {
-                    itemKey = MakeItemKey(id),
-                    minPrice = 0,
-                    seq = #detailQueue + 1,
-                })
+            local itemString = type(entry) == "table" and entry.itemString or nil
+            local suffix = 0
+            if itemString then
+                local parsedID, parsedSuffix = parseWishListItemString(itemString)
+                if (not id or id <= 0) and parsedID then
+                    id = parsedID
+                end
+                suffix = parsedSuffix or 0
+            end
+            if id and id > 0 then
+                local itemKey = MakeItemKey(id, 0, suffix)
+                local sig = ItemKeySignature(itemKey)
+                if not seenKeys[sig] then
+                    seenKeys[sig] = true
+                    local summaryEntry = {
+                        itemKey = itemKey,
+                        itemID = id,
+                        itemString = itemString,
+                        listName = (type(entry) == "table" and entry.listName) or "Wish List",
+                        isAccount = (type(entry) == "table" and entry.isAccount) or false,
+                        addedBy = (type(entry) == "table" and entry.addedBy) or nil,
+                        status = "notListed",
+                        minPrice = nil,
+                    }
+                    summaryEntries[#summaryEntries + 1] = summaryEntry
+                    detailQueue[#detailQueue + 1] = {
+                        itemKey = itemKey,
+                        minPrice = 0,
+                        seq = #detailQueue + 1,
+                        summaryEntry = summaryEntry,
+                    }
+                end
             end
         end
     end
@@ -1048,37 +1351,40 @@ function Scanner:StartWishListScan(opts, onProgress, onComplete, onPartial)
         FinishScan(true)
     end
 
+    local scanOpts = CopyOpts(opts)
+    local configuredBudget = tonumber(scanOpts.maxBudgetCopper) or 0
+    local bypassFilters = scanOpts.bypassFilters
+    if bypassFilters == nil then
+        bypassFilters = (NS.GetOption and NS.GetOption("wishListBypassFilters") ~= false) or false
+    end
+    if bypassFilters then
+        scanOpts.slotFilter = "ALL"
+        scanOpts.minQuality = nil
+        scanOpts.maxBudgetCopper = 0
+    end
+
+    ResetState()
     lastScanStats = NewScanStats("WISHLIST")
     lastScanStats.detailCandidates = #detailQueue
     lastScanStats.detailQueued = #detailQueue
 
     state.mode = "DETAIL"
     state.scanMode = "WISHLIST"
-    state.opts = CopyOpts(opts)
+    state.opts = scanOpts
     state.onProgress = onProgress
     state.onComplete = onComplete
     state.onPartial = onPartial
     state.rawListings = {}
-
-    state.browseQuery = nil
-    state.browseProcessedCount = 0
-    state.browseTotalSeen = 0
-    state.browsePages = 0
-    state.budgetCutoffReached = false
-    state.flbPruneCache = nil
-
     state.detailQueue = detailQueue
     state.detailQueuedSet = {}
-    state.detailIndex = 0
-    state.currentItemKey = nil
-    state.detailPageCount = 0
-    state.detailCompletedSincePartial = 0
-    state.lastPartialCount = 0
-
-    state.pendingAction = nil
-    state.lastSentAction = nil
-    state.droppedRetries = 0
-    state.throttleRetries = 0
+    state.wishListBudgetCopper = configuredBudget
+    state.wishListSummary = {
+        total = #summaryEntries,
+        listed = 0,
+        overBudget = 0,
+        notListed = #summaryEntries,
+        entries = summaryEntries,
+    }
 
     ProcessNextDetail()
 
@@ -1092,7 +1398,8 @@ function Scanner:FetchItemDetails(itemKey, onComplete)
         return false, "Invalid itemKey"
     end
 
-    if not C_AuctionHouse or not C_AuctionHouse.SendSearchQuery then
+    local ah = getAH()
+    if not ah or not ah.SendSearchQuery then
         return false, "Auction House API unavailable"
     end
 
@@ -1104,33 +1411,13 @@ function Scanner:FetchItemDetails(itemKey, onComplete)
         FinishScan(true)
     end
 
+    ResetState()
     state.mode = "SINGLE_DETAIL"
     state.scanMode = "EXACT"
     state.opts = {}
-    state.onProgress = nil
     state.onComplete = onComplete
-    state.onPartial = nil
     state.rawListings = {}
-
-    state.browseQuery = nil
-    state.browseProcessedCount = 0
-    state.browseTotalSeen = 0
-    state.browsePages = 0
-    state.budgetCutoffReached = false
-    state.flbPruneCache = nil
-
-    state.detailQueue = nil
-    state.detailQueuedSet = nil
-    state.detailIndex = 0
     state.currentItemKey = itemKey
-    state.detailPageCount = 0
-    state.detailCompletedSincePartial = 0
-    state.lastPartialCount = 0
-
-    state.pendingAction = nil
-    state.lastSentAction = nil
-    state.droppedRetries = 0
-    state.throttleRetries = 0
 
     ScheduleThrottledAction("SEND_DETAIL")
 

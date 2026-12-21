@@ -2570,6 +2570,429 @@ test("K5: Cached GetCharacterTelemetry() does not re-call GetTotals until invali
     assertEq(totalsCalls, 4, "FLB_CHANGED must invalidate telemetry cache")
 end)
 
+-- L. Milestone 3: Core Ignore/Snapshots, Scanner Adapter/Replicate/WishList/PrePrune, Evaluator C7/Basket
+test("L1: Core ignore/snooze (per-char persistence, alt isolation, session snooze, clear) and priceSnapshots cap (2000)", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Per-character ignore vs session snooze
+    local key1001 = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }
+    local link1002 = "|cff0070dd|Hitem:1002::::::123::40:::::|h[Tiger Chest]|h|r"
+    local key1002 = { itemID = 1002, itemLevel = 44, itemSuffix = 123 }
+
+    assertTrue(NS.IgnoreItem(key1001, false))
+    assertTrue(NS.IgnoreItem(link1002, true)) -- session snooze by link
+    assertTrue(NS.IsItemIgnored(key1001))
+    assertTrue(NS.IsItemIgnored(key1002), "Ignoring by link (ilvl=0) must match itemKey with ilvl=44")
+    assertTrue(NS.IgnoreItem(1003, false))
+    assertTrue(NS.IsItemIgnored({ itemID = 1003, itemLevel = 45, itemSuffix = 0 }), "Ignoring numeric base itemID must match itemKey")
+
+    local cnt = NS.GetIgnoredCount()
+    assertEq(cnt.permanent, 2)
+    assertEq(cnt.session, 1)
+
+    -- Alt isolation: switching ForeverAuctionUpgradesCharDB keeps session snooze, isolates permanent ignores
+    local mainChar = ForeverAuctionUpgradesCharDB
+    ForeverAuctionUpgradesCharDB = {}
+    assertFalse(NS.IsItemIgnored(key1001), "Alt must NOT inherit main's permanent ignore")
+    assertTrue(NS.IsItemIgnored(key1002), "Session snooze stays active across alt swap in same session")
+    ForeverAuctionUpgradesCharDB = mainChar
+    assertTrue(NS.IsItemIgnored(key1001))
+
+    -- Unignore & ClearIgnoredItems
+    assertTrue(NS.UnignoreItem(1003))
+    assertFalse(NS.IsItemIgnored(1003))
+    assertEq(NS.ClearIgnoredItems(true), 1)
+    assertFalse(NS.IsItemIgnored(key1002))
+    assertTrue(NS.IsItemIgnored(key1001))
+    assertEq(NS.ClearIgnoredItems(false), 1)
+    assertFalse(NS.IsItemIgnored(key1001))
+
+    -- Price snapshots: record, lookup, and 2000-entry cap (oldest-first eviction)
+    assertEq(NS.GetPreviousPrice(key1001), nil)
+    assertTrue(NS.RecordPriceSnapshot(key1001, 15000, 100))
+    assertEq(NS.GetPreviousPrice(key1001), 15000)
+
+    local snaps = ForeverAuctionUpgradesDB.priceSnapshots
+    snaps["1001:42:0"] = nil
+    for i = 1, 2003 do
+        snaps[string.format("%d:40:0", 20000 + i)] = { p = 1000 + i, t = i, s = i }
+    end
+    assertTrue(NS.RecordPriceSnapshot({ itemID = 99999, itemLevel = 40, itemSuffix = 0 }, 7777, 5000))
+    assertEq(NS.GetPreviousPrice({ itemID = 20001, itemLevel = 40, itemSuffix = 0 }), nil, "Oldest snapshot #1 must be evicted")
+    assertEq(NS.GetPreviousPrice({ itemID = 20004, itemLevel = 40, itemSuffix = 0 }), nil, "Oldest snapshot #4 must be evicted")
+    assertEq(NS.GetPreviousPrice({ itemID = 20005, itemLevel = 40, itemSuffix = 0 }), 1005, "Snapshot #5 must survive")
+    assertEq(NS.GetPreviousPrice({ itemID = 99999, itemLevel = 40, itemSuffix = 0 }), 7777)
+    local totalSnaps = 0
+    for _ in pairs(snaps) do totalSnaps = totalSnaps + 1 end
+    assertEq(totalSnaps, 2000, "priceSnapshots must stay capped at 2000")
+end)
+
+test("L2: Scanner:SetAdapter mock seam, browseTruncated (50 pages), and candidatesDropped (1000 cap)", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local sentBrowse = 0
+    local sentMore = 0
+    local fakeAH = {
+        IsThrottledMessageSystemReady = function() return true end,
+        SendBrowseQuery = function() sentBrowse = sentBrowse + 1 end,
+        RequestMoreBrowseResults = function() sentMore = sentMore + 1 end,
+        HasFullBrowseResults = function() return false end,
+        GetBrowseResults = function() return {} end,
+        SendSearchQuery = function() end,
+        MakeItemKey = function(id, ilvl, suffix) return { itemID = id, itemLevel = ilvl or 0, itemSuffix = suffix or 0, battlePetSpeciesID = 0 } end,
+    }
+    NS.Scanner:SetAdapter({ C_AuctionHouse = fakeAH })
+
+    -- 1) 50 browse pages with HasFullBrowseResults=false sets browseTruncated=true
+    assertTrue(NS.Scanner:StartBrowseScan({}, nil, function() end))
+    assertEq(sentBrowse, 1)
+    for page = 1, 50 do
+        NS.Scanner:HandleEvent("AUCTION_HOUSE_BROWSE_RESULTS_ADDED", {
+            { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, minPrice = 10000 + page, totalQuantity = 1 },
+        })
+    end
+    assertFalse(NS.Scanner:IsScanning())
+    assertEq(sentMore, 49, "Should request 49 more pages after initial page 1 (50 total)")
+    assertTrue(NS.Scanner:GetLastScanStats().browseTruncated, "browseTruncated must be true after 50 pages with hasFull=false")
+
+    -- 2) 1002 distinct suffix candidates drops 2 past MAX_DETAIL_CANDIDATES=1000
+    fakeAH.HasFullBrowseResults = function() return true end
+    local batch = {}
+    for i = 1, 1002 do
+        batch[i] = { itemKey = { itemID = 1002, itemLevel = 44, itemSuffix = 1000 + i }, minPrice = 5000 + i, totalQuantity = 1 }
+    end
+    assertTrue(NS.Scanner:StartBrowseScan({ scanMode = "BALANCED" }, nil, function() end))
+    NS.Scanner:HandleEvent("AUCTION_HOUSE_BROWSE_RESULTS_ADDED", batch)
+    local st = NS.Scanner:GetLastScanStats()
+    assertEq(st.detailQueued, 1000)
+    assertEq(st.candidatesDropped, 2, "Should record 2 dropped candidates past 1000 cap")
+    NS.Scanner:Cancel()
+    NS.Scanner:ResetAdapter()
+end)
+
+test("L3: Scanner cross-scan prePruneGainCache numeric gain caching & FLB_CHANGED invalidation", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local getGainCalls = 0
+    local origGetGain = ForeverLevelingBiS_API.GetGain
+    ForeverLevelingBiS_API.GetGain = function(linkOrID, line, opts)
+        getGainCalls = getGainCalls + 1
+        if linkOrID == 5001 then
+            return nil, false
+        end
+        return origGetGain(linkOrID, line, opts)
+    end
+    NS.ItemIntel:InvalidateCache()
+    NS.Scanner:InvalidatePrePruneCache()
+
+    local kPrune = { itemID = 5001, itemLevel = 40, itemSuffix = 901 }
+    Mock.browseResults = { { itemKey = kPrune, minPrice = 5000, totalQuantity = 1 } }
+    Mock.hasFullBrowse = true
+
+    -- Scan 1 calls FLB.GetGain once and prunes 5001
+    NS.Scanner:StartBrowseScan({ scanMode = "BALANCED" }, nil, function() end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+    assertEq(getGainCalls, 1)
+    assertEq(NS.Scanner:GetLastScanStats().prunedByFLB, 1)
+
+    -- Scan 2 hits cross-scan prePruneGainCache -> 0 extra FLB.GetGain calls
+    NS.Scanner:StartBrowseScan({ scanMode = "BALANCED" }, nil, function() end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+    assertEq(getGainCalls, 1, "Second scan must reuse cross-scan prePruneGainCache")
+    assertEq(NS.Scanner:GetLastScanStats().prunedByFLB, 1)
+
+    -- FLB_CHANGED invalidates both ItemIntel and Scanner prePruneGainCache -> re-queries once
+    for i = 1, #Mock.flbChangedListeners do Mock.flbChangedListeners[i]() end
+    NS.Scanner:StartBrowseScan({ scanMode = "BALANCED" }, nil, function() end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+    assertEq(getGainCalls, 2, "FLB_CHANGED must invalidate prePruneGainCache")
+end)
+
+test("L4: Scanner StartWishListScan preserves random-suffix itemString, bypassFilters, and lastWishListSummary", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local bearStr = "item:1002::::::777::40:::::"
+    local bearLink = "|cff0070dd|H" .. bearStr .. "|h[Breastplate of the Bear]|h|r"
+    ForeverLevelingBiS_API.GetWishLists = function()
+        return {
+            {
+                name = "Main List",
+                account = false,
+                items = {
+                    { id = 1002, itemString = bearStr },
+                    { id = 1003 },
+                },
+            },
+            {
+                name = "Alt Shared",
+                account = true,
+                items = {
+                    { id = 1008, by = "AltPriest" },
+                },
+            },
+        }
+    end
+
+    Mock.itemSearchResults["1002:777"] = {
+        { itemKey = { itemID = 1002, itemLevel = 0, itemSuffix = 777 }, itemLink = bearLink, buyoutAmount = 15000, auctionID = 1, quantity = 1 },
+    }
+    Mock.itemSearchResults["1003:0"] = {
+        { itemKey = { itemID = 1003, itemLevel = 0, itemSuffix = 0 }, itemLink = Mock.items[1003].link, buyoutAmount = 90000, auctionID = 2, quantity = 1 },
+    }
+    Mock.itemSearchResults["1008:0"] = {}
+
+    local gotListings, gotSummary
+    -- Pass strict slot/budget filters that would normally hide 1002/1003; bypassFilters=true keeps them visible
+    assertTrue(NS.Scanner:StartWishListScan({
+        slotFilter = "HEAD",
+        minQuality = 4,
+        maxBudgetCopper = 50000,
+        bypassFilters = true,
+    }, nil, function(listings, aborted, summary)
+        assertFalse(aborted)
+        gotListings = listings
+        gotSummary = summary
+    end))
+
+    -- Deliver all 3 queries
+    assertEq(Mock.searchQueries[1].itemKey.itemID, 1002)
+    assertEq(Mock.searchQueries[1].itemKey.itemSuffix, 777, "Wish List scan must preserve random suffix from itemString")
+    fireEvent("ITEM_SEARCH_RESULTS_UPDATED", Mock.searchQueries[1].itemKey)
+
+    assertEq(Mock.searchQueries[2].itemKey.itemID, 1003)
+    fireEvent("ITEM_SEARCH_RESULTS_UPDATED", Mock.searchQueries[2].itemKey)
+
+    assertEq(Mock.searchQueries[3].itemKey.itemID, 1008)
+    fireEvent("ITEM_SEARCH_RESULTS_UPDATED", Mock.searchQueries[3].itemKey)
+
+    assertEq(#gotListings, 2, "bypassFilters=true must keep both listed wish-list items including over-budget 1003")
+    assertEq(gotSummary.total, 3)
+    assertEq(gotSummary.listed, 1, "1002 (15000 <= 50000) is listed")
+    assertEq(gotSummary.overBudget, 1, "1003 (90000 > 50000) is overBudget")
+    assertEq(gotSummary.notListed, 1, "1008 has no active listings")
+
+    local stored = NS.Scanner:GetLastWishListSummary()
+    assertEq(stored.total, 3)
+    assertEq(stored.entries[3].addedBy, "AltPriest")
+    assertTrue(stored.entries[3].isAccount)
+end)
+
+test("L5: Scanner TryReadReplicateSnapshot reads full-scan snapshot with zero SendBrowseQuery calls", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Missing API returns nil, reason
+    local miss, missReason = NS.Scanner:TryReadReplicateSnapshot({})
+    assertEq(miss, nil)
+    assertEq(missReason, "replicate_unavailable")
+
+    -- Empty snapshot returns nil, replicate_empty
+    local repItems = {}
+    local adapter = {
+        GetNumReplicateItems = function() return #repItems end,
+        GetReplicateItemInfo = function(idx)
+            local r = repItems[idx + 1]
+            if not r then return nil end
+            return r.name, nil, r.count, r.quality, true, r.level, nil, 0, 0, r.buyout, r.bid, nil, nil, nil, nil, r.saleStatus, r.itemID, true
+        end,
+        GetReplicateItemLink = function(idx)
+            local r = repItems[idx + 1]
+            return r and r.link or nil
+        end,
+    }
+    NS.Scanner:SetAdapter(adapter)
+    local empty, emptyReason = NS.Scanner:TryReadReplicateSnapshot({})
+    assertEq(empty, nil)
+    assertEq(emptyReason, "replicate_empty")
+
+    -- Populated snapshot filters by budget, quality, level, slot, and sold status
+    repItems = {
+        { name = "Good Helm", count = 1, quality = 2, level = 37, buyout = 15000, bid = 10000, saleStatus = 0, itemID = 1001, link = Mock.items[1001].link },
+        { name = "Too Expensive", count = 1, quality = 2, level = 37, buyout = 90000, bid = 80000, saleStatus = 0, itemID = 1001, link = Mock.items[1001].link },
+        { name = "Sold Item", count = 1, quality = 2, level = 37, buyout = 10000, bid = 10000, saleStatus = 1, itemID = 1001, link = Mock.items[1001].link },
+        { name = "Wrong Slot", count = 1, quality = 3, level = 39, buyout = 12000, bid = 10000, saleStatus = 0, itemID = 1002, link = Mock.items[1002].link },
+    }
+    local listings, meta = NS.Scanner:TryReadReplicateSnapshot({
+        maxBudgetCopper = 50000,
+        minQuality = 2,
+        minLevel = 30,
+        maxLevel = 40,
+        slotFilter = "HEAD",
+    })
+    assertEq(#Mock.browseQueries, 0, "TryReadReplicateSnapshot must never send SendBrowseQuery")
+    assertEq(#listings, 1)
+    assertEq(listings[1].itemID, 1001)
+    assertEq(listings[1].buyoutCopper, 15000)
+    assertTrue(listings[1].fromReplicate)
+    assertEq(meta.totalReplicate, 4)
+    assertEq(meta.matched, 1)
+    assertEq(meta.source, "replicate")
+
+    NS.Scanner:ResetAdapter()
+end)
+
+test("L6: Evaluator persistent per-epoch memoization, normalized dedupe across uniqueIDs/nil links, and ignore filter", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    Mock.getItemInfoCalls = 0
+    Mock.flbGetGainCalls = {}
+
+    local raw = {
+        { itemID = 1001, buyoutCopper = 20000, auctionID = 1, isEstimate = false },
+    }
+    local r1 = NS.Eval:EvaluateListings(raw, { specLine = 1 })
+    assertEq(#r1, 1)
+    local info1 = Mock.getItemInfoCalls
+    local gain1 = #Mock.flbGetGainCalls
+
+    -- Re-evaluating within same epoch skips duplicate GetItemInfo and FLB.GetGain calls
+    local r2 = NS.Eval:EvaluateListings(raw, { specLine = 1 })
+    assertEq(#r2, 1)
+    assertEq(Mock.getItemInfoCalls, info1, "ItemInfo must be memoized across calls in same epoch")
+    assertEq(#Mock.flbGetGainCalls, gain1, "FLB.GetGain must be memoized across calls in same epoch")
+
+    -- InvalidateCache forces fresh lookup
+    NS.Eval:InvalidateCache()
+    NS.Eval:EvaluateListings(raw, { specLine = 1 })
+    assertTrue(Mock.getItemInfoCalls > info1, "InvalidateCache must clear ItemInfo cache")
+
+    -- Normalized dedupe across differing seller uniqueIDs AND nil link
+    local linkA = "|cff1eff00|Hitem:1001::::::0:111111:40:::::|h[Savage Iron Helm]|h|r"
+    local linkB = "|cff1eff00|Hitem:1001::::::0:222222:40:::::|h[Savage Iron Helm]|h|r"
+    local deduped = NS.Eval:EvaluateListings({
+        { itemID = 1001, itemLink = linkA, buyoutCopper = 25000, auctionID = 10, isEstimate = false },
+        { itemID = 1001, itemLink = linkB, buyoutCopper = 15000, auctionID = 11, isEstimate = false },
+        { itemID = 1001, itemLink = nil, buyoutCopper = 15000, auctionID = nil, isEstimate = true },
+    }, { dedupeByItem = true })
+    assertEq(#deduped, 1, "Listings with different uniqueIDs or nil links must dedupe to 1")
+    assertEq(deduped[1].buyoutCopper, 15000)
+    assertEq(deduped[1].auctionID, 11)
+
+    -- Ignore filter excludes ignored item unless includeIgnored=true
+    NS.IgnoreItem(1001, false)
+    local filtered, _, stats = NS.Eval:EvaluateListings(raw, {})
+    assertEq(#filtered, 0)
+    assertEq(stats.filteredByIgnore, 1)
+    local included = NS.Eval:EvaluateListings(raw, { includeIgnored = true })
+    assertEq(#included, 1)
+end)
+
+test("L7: Evaluator equipped comparison, multiSpec specGains + isBestForSlot, Auctionator marketDeltaPct, and session priceDeltaCopper", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Equipped head link exists; ring slot 11 is empty
+    GetInventoryItemLink = function(_, slotID)
+        if slotID == 1 then
+            return "|cff1eff00|Hitem:1006::::::::40:::::|h[Old Helm]|h|r"
+        end
+        return nil
+    end
+
+    -- Soft Auctionator.API.v1
+    Auctionator = {
+        API = {
+            v1 = {
+                GetAuctionPriceByItemLink = function(_, link)
+                    if link == Mock.items[1001].link then return 20000 end
+                    return nil
+                end,
+                GetAuctionAgeByItemLink = function(_, link)
+                    if link == Mock.items[1001].link then return 2 end
+                    return nil
+                end,
+            },
+        },
+    }
+
+    -- Record previous scan snapshot for 1001 at 18000c
+    NS.RecordPriceSnapshot({ itemID = 1001, itemLevel = 0, itemSuffix = 0 }, 18000, 100)
+
+    local res = NS.Eval:EvaluateListings({
+        { itemID = 1001, itemLink = Mock.items[1001].link, buyoutCopper = 13000, auctionID = 1, isEstimate = false },
+        { itemID = 1008, itemLink = Mock.items[1008].link, buyoutCopper = 50000, auctionID = 2, isEstimate = false },
+    }, { multiSpec = true, sortMode = "PRICE" })
+
+    assertEq(#res, 2)
+    -- 1001: equipped, -35% vs Auctionator 20000c, -5000c vs previous 18000c, 2 specGains, isBestForSlot
+    local helm = res[1]
+    assertEq(helm.itemID, 1001)
+    assertFalse(helm.isEmptySlot)
+    assertTrue(helm.equippedLink ~= nil)
+    assertEq(helm.marketPriceCopper, 20000)
+    assertEq(helm.marketDeltaPct, -35)
+    assertEq(helm.marketAgeDays, 2)
+    assertEq(helm.prevPriceCopper, 18000)
+    assertEq(helm.priceDeltaCopper, -5000)
+    assertEq(#helm.specGains, 2)
+    assertEq(helm.specGains[1].gain, 2.0)
+    assertEq(helm.specGains[2].gain, 1.0)
+    assertTrue(helm.isBestForSlot)
+    assertTrue(helm.bestSlotSpecs[1] and helm.bestSlotSpecs[2])
+
+    -- 1008: empty ring slot
+    local ring = res[2]
+    assertTrue(ring.isEmptySlot)
+    assertEq(ring.equippedLink, nil)
+
+    -- RecordScanSnapshots updates stored price
+    assertEq(NS.Eval:RecordScanSnapshots(res, 200), 2)
+    assertEq(NS.GetPreviousPrice({ itemID = 1001, itemLevel = 0, itemSuffix = 0 }), 13000)
+
+    Auctionator = nil
+end)
+
+test("L8: Evaluator:ComputeUpgradeBasket greedy solver (single slot, dual rings/trinkets, 2H vs MH/OH conflict, budget, dedupe)", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local candidates = {
+        -- High gain/copper 2H weapon (10 / 2000 = 0.005)
+        { itemID = 1, equipLoc = "INVTYPE_2HWEAPON", gain = 10, buyoutCopper = 2000, auctionID = 1, name = "Big 2H" },
+        -- MH (4 / 1500 = 0.0026) and OH (3 / 1000 = 0.003) -> blocked by 2H!
+        { itemID = 2, equipLoc = "INVTYPE_WEAPONMAINHAND", gain = 4, buyoutCopper = 1500, auctionID = 2, name = "MH Sword" },
+        { itemID = 3, equipLoc = "INVTYPE_SHIELD", gain = 3, buyoutCopper = 1000, auctionID = 3, name = "Shield" },
+        -- Two competing helms (single slot: only best ratio chosen)
+        { itemID = 4, equipLoc = "INVTYPE_HEAD", gain = 5, buyoutCopper = 1000, auctionID = 4, name = "Helm A" },
+        { itemID = 5, equipLoc = "INVTYPE_HEAD", gain = 8, buyoutCopper = 4000, auctionID = 5, name = "Helm B" },
+        -- Three rings (dual slot cap = 2, and duplicate itemID 6 skipped by dedupe)
+        { itemID = 6, equipLoc = "INVTYPE_FINGER", gain = 4, buyoutCopper = 1000, auctionID = 6, name = "Ring A" },
+        { itemID = 6, equipLoc = "INVTYPE_FINGER", gain = 4, buyoutCopper = 1100, auctionID = 7, name = "Ring A dup" },
+        { itemID = 7, equipLoc = "INVTYPE_FINGER", gain = 3, buyoutCopper = 1000, auctionID = 8, name = "Ring B" },
+        { itemID = 8, equipLoc = "INVTYPE_FINGER", gain = 2, buyoutCopper = 1000, auctionID = 9, name = "Ring C" },
+        -- Expensive boots that blow remaining budget
+        { itemID = 9, equipLoc = "INVTYPE_FEET", gain = 6, buyoutCopper = 5000, auctionID = 10, name = "Pricey Boots" },
+    }
+
+    local basket = NS.Eval:ComputeUpgradeBasket(candidates, 5500)
+    -- Expected picks by ratio DESC:
+    -- 1. Big 2H (0.005, 2000c) -> total 2000, blocks MH & Shield
+    -- 2. Helm A (0.005, 1000c) -> total 3000, blocks Helm B
+    -- 3. Ring A (0.004, 1000c) -> total 4000, ring count 1
+    --    Ring A dup skipped (same itemID)
+    -- 4. Ring B (0.003, 1000c) -> total 5000, ring count 2 (blocks Ring C)
+    --    Pricey Boots skipped (5000 > 500 remaining)
+    assertEq(#basket.items, 4)
+    assertEq(basket.totalCost, 5000)
+    assertEq(basket.totalGain, 22)
+    assertEq(basket.remainingBudget, 500)
+
+    local pickedIDs = {}
+    for i = 1, #basket.items do
+        pickedIDs[basket.items[i].itemID] = true
+    end
+    assertTrue(pickedIDs[1] and pickedIDs[4] and pickedIDs[6] and pickedIDs[7])
+    assertFalse(pickedIDs[2] or pickedIDs[3], "2H must block MH and Shield")
+    assertFalse(pickedIDs[5], "Single HEAD slot must pick only one helm")
+    assertFalse(pickedIDs[8], "Dual FINGER slot must cap at 2 rings")
+    assertFalse(pickedIDs[9], "Over-budget boots must be skipped")
+end)
+
 -- ============================================================================
 -- Summary
 -- ============================================================================

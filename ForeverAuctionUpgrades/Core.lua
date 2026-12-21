@@ -45,6 +45,11 @@ NS.DEFAULTS = {
     sortMode = "PRICE",
     specLine = 1,
     panelOpen = true,
+    canAffordOnly = false,
+    multiSpec = false,
+    reuseReplicate = true,
+    wishListBypassFilters = true,
+    bargainAlerts = true,
 }
 
 local VALID_SCAN_MODES = {
@@ -89,10 +94,86 @@ local CHAR_OPTION_KEYS = {
     specLine = true,
 }
 
+local MAX_PRICE_SNAPSHOTS = 2000
+
 local isReady = false
 local readyCallbacks = {}
 local eventCallbacks = {}
 local suffixCacheInitedFor = nil
+local sessionSnoozed = {}
+local snapshotSeq = 0
+
+local function readNow()
+    if type(time) == "function" then
+        return tonumber(time()) or 0
+    end
+    if type(GetTime) == "function" then
+        return tonumber(GetTime()) or 0
+    end
+    if os and type(os.time) == "function" then
+        return tonumber(os.time()) or 0
+    end
+    return 0
+end
+
+local function parseItemStringKey(str)
+    if type(str) ~= "string" then
+        return nil, nil
+    end
+    local itemStr = str:match("|H(item:[^|]+)|h") or str:match("^(item:[^|]+)$")
+    if not itemStr then
+        return nil, nil
+    end
+    local fields = {}
+    local pos = 1
+    while true do
+        local colon = itemStr:find(":", pos, true)
+        if not colon then
+            fields[#fields + 1] = itemStr:sub(pos)
+            break
+        end
+        fields[#fields + 1] = itemStr:sub(pos, colon - 1)
+        pos = colon + 1
+    end
+    local itemID = tonumber(fields[2])
+    if not itemID or itemID <= 0 then
+        return nil, nil
+    end
+    local suffix = tonumber(fields[8]) or 0
+    return math.floor(itemID), math.floor(suffix)
+end
+
+local function normalizeItemKey(itemKeyOrID)
+    if type(itemKeyOrID) == "table" then
+        local itemID = tonumber(itemKeyOrID.itemID)
+        if not itemID or itemID <= 0 then
+            return nil, nil
+        end
+        local level = tonumber(itemKeyOrID.itemLevel) or 0
+        if level < 0 then
+            level = 0
+        end
+        local suffix = tonumber(itemKeyOrID.itemSuffix) or 0
+        return string.format("%d:%d:%d", math.floor(itemID), math.floor(level), math.floor(suffix)), math.floor(itemID), math.floor(suffix)
+    elseif type(itemKeyOrID) == "number" then
+        if itemKeyOrID <= 0 then
+            return nil, nil
+        end
+        local id = math.floor(itemKeyOrID)
+        return tostring(id), id, nil
+    elseif type(itemKeyOrID) == "string" then
+        local num = tonumber(itemKeyOrID)
+        if num and num > 0 then
+            local id = math.floor(num)
+            return tostring(id), id, nil
+        end
+        local itemID, suffix = parseItemStringKey(itemKeyOrID)
+        if itemID then
+            return string.format("%d:0:%d", itemID, suffix), itemID, suffix
+        end
+    end
+    return nil, nil
+end
 
 local function ensureDB()
     if type(ForeverAuctionUpgradesDB) ~= "table" then
@@ -110,6 +191,9 @@ local function ensureDB()
     if type(globalDB.suffixCache) ~= "table" then
         globalDB.suffixCache = {}
     end
+    if type(globalDB.priceSnapshots) ~= "table" then
+        globalDB.priceSnapshots = {}
+    end
     if NS.SuffixCache and type(NS.SuffixCache.Init) == "function" and suffixCacheInitedFor ~= globalDB.suffixCache then
         NS.SuffixCache:Init(globalDB.suffixCache)
         suffixCacheInitedFor = globalDB.suffixCache
@@ -125,6 +209,9 @@ local function ensureDB()
     local charDB = ForeverAuctionUpgradesCharDB
     if type(charDB.options) ~= "table" then
         charDB.options = {}
+    end
+    if type(charDB.ignoredItems) ~= "table" then
+        charDB.ignoredItems = {}
     end
 
     for key, defaultVal in pairs(NS.DEFAULTS) do
@@ -638,6 +725,184 @@ function NS.GetSuffixCacheCount()
         return NS.SuffixCache:Count()
     end
     return 0
+end
+
+local function clearTableSafe(tbl)
+    local keys = {}
+    for k in pairs(tbl) do
+        keys[#keys + 1] = k
+    end
+    for i = 1, #keys do
+        tbl[keys[i]] = nil
+    end
+    return #keys
+end
+
+local function countTableKeys(tbl)
+    local count = 0
+    for _ in pairs(tbl) do
+        count = count + 1
+    end
+    return count
+end
+
+function NS.IsItemIgnored(itemKeyOrID)
+    local key, itemID, suffix = normalizeItemKey(itemKeyOrID)
+    if not key then
+        return false
+    end
+    local _, charDB = ensureDB()
+    local perm = charDB.ignoredItems
+
+    if perm[key] or sessionSnoozed[key] then
+        return true
+    end
+    if suffix ~= nil then
+        local noLvlKey = string.format("%d:0:%d", itemID, suffix)
+        if noLvlKey ~= key and (perm[noLvlKey] or sessionSnoozed[noLvlKey]) then
+            return true
+        end
+    end
+    local baseKey = tostring(itemID)
+    if baseKey ~= key and (perm[baseKey] or sessionSnoozed[baseKey]) then
+        return true
+    end
+    return false
+end
+
+function NS.IgnoreItem(itemKeyOrID, sessionOnly)
+    local key = normalizeItemKey(itemKeyOrID)
+    if not key then
+        return false
+    end
+    if sessionOnly then
+        sessionSnoozed[key] = true
+    else
+        local _, charDB = ensureDB()
+        charDB.ignoredItems[key] = true
+    end
+    return true
+end
+
+function NS.UnignoreItem(itemKeyOrID)
+    local key, itemID, suffix = normalizeItemKey(itemKeyOrID)
+    if not key then
+        return false
+    end
+    local _, charDB = ensureDB()
+    local perm = charDB.ignoredItems
+    local removed = false
+
+    local candidates = { key }
+    if suffix ~= nil then
+        local noLvlKey = string.format("%d:0:%d", itemID, suffix)
+        if noLvlKey ~= key then
+            candidates[#candidates + 1] = noLvlKey
+        end
+    end
+    local baseKey = tostring(itemID)
+    if baseKey ~= key then
+        candidates[#candidates + 1] = baseKey
+    end
+
+    for i = 1, #candidates do
+        local k = candidates[i]
+        if perm[k] then
+            perm[k] = nil
+            removed = true
+        end
+        if sessionSnoozed[k] then
+            sessionSnoozed[k] = nil
+            removed = true
+        end
+    end
+    return removed
+end
+
+function NS.ClearIgnoredItems(sessionOnly)
+    local _, charDB = ensureDB()
+    local cleared = 0
+    if sessionOnly == true then
+        cleared = clearTableSafe(sessionSnoozed)
+    elseif sessionOnly == false then
+        cleared = clearTableSafe(charDB.ignoredItems)
+    else
+        cleared = clearTableSafe(charDB.ignoredItems) + clearTableSafe(sessionSnoozed)
+    end
+    return cleared
+end
+
+function NS.GetIgnoredCount()
+    local _, charDB = ensureDB()
+    return {
+        permanent = countTableKeys(charDB.ignoredItems),
+        session = countTableKeys(sessionSnoozed),
+    }
+end
+
+function NS.GetPreviousPrice(itemKeyOrID)
+    local key, itemID, suffix = normalizeItemKey(itemKeyOrID)
+    if not key then
+        return nil
+    end
+    local globalDB = ensureDB()
+    local snaps = globalDB.priceSnapshots
+
+    local entry = snaps[key]
+    if type(entry) ~= "table" and suffix ~= nil then
+        local noLvlKey = string.format("%d:0:%d", itemID, suffix)
+        if noLvlKey ~= key then
+            entry = snaps[noLvlKey]
+        end
+    end
+    if type(entry) == "table" and type(entry.p) == "number" and entry.p > 0 then
+        return entry.p
+    end
+    return nil
+end
+
+function NS.RecordPriceSnapshot(itemKeyOrID, priceCopper, now)
+    local key = normalizeItemKey(itemKeyOrID)
+    local price = tonumber(priceCopper)
+    if not key or not price or price <= 0 then
+        return false
+    end
+    local globalDB = ensureDB()
+    local snaps = globalDB.priceSnapshots
+    local ts = (now ~= nil) and (tonumber(now) or 0) or readNow()
+    snapshotSeq = snapshotSeq + 1
+
+    snaps[key] = {
+        p = math.floor(price + 0.5),
+        t = ts,
+        s = snapshotSeq,
+    }
+
+    local count = countTableKeys(snaps)
+    if count > MAX_PRICE_SNAPSHOTS then
+        local entries = {}
+        for k, v in pairs(snaps) do
+            entries[#entries + 1] = {
+                key = k,
+                t = (type(v) == "table" and tonumber(v.t)) or 0,
+                s = (type(v) == "table" and tonumber(v.s)) or 0,
+            }
+        end
+        table.sort(entries, function(a, b)
+            if a.t ~= b.t then
+                return a.t < b.t
+            end
+            if a.s ~= b.s then
+                return a.s < b.s
+            end
+            return a.key < b.key
+        end)
+        local removeCount = #entries - MAX_PRICE_SNAPSHOTS
+        for i = 1, removeCount do
+            snaps[entries[i].key] = nil
+        end
+    end
+    return true
 end
 
 NS.HandleSlashCommand = handleSlashCommand
