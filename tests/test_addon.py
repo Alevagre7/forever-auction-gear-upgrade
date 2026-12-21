@@ -3,13 +3,16 @@
 Verification runner for ForeverAuctionUpgrades (WoW: Forever, Interface 16001).
 
 Checks performed:
-  1. TOC integrity (folder match, Interface: 16001, exact 5 Lua files in load order,
-     OptionalDeps: ForeverLevelingBiS, SavedVariables).
-  2. Strict Lua 5.1 syntax parsing & stray global variable leak audit across all 5 Lua files.
-  3. Packaging & scripts validation (.pkgmeta, .github/workflows/release.yml, bash -n scripts/install-local.sh).
-  4. Cross-module contract static check (PlaceBid only inside OnAccept, never passing carried to GetGain).
-  5. Full behavioral test suite (tests/run_tests.lua) executed via native lua/lua5.1/luajit if present,
-     or via tests/lua51_engine.py (strict Python Lua 5.1 VM).
+  1. TOC integrity (folder match, Interface: 16001, 4 vendored libs + 10 addon Lua files in
+     exact load order, OptionalDeps: ForeverLevelingBiS, SavedVariables, version parity).
+  2. Strict Lua 5.1 syntax parsing & stray global variable leak audit across all 10 addon
+     Lua files and 4 vendored libs.
+  3. AST-based safety invariants (PlaceBid strictly inside PurchaseFlow.lua popup OnAccept,
+     zero carried= key assignments, zero automatic ReplicateItems() calls).
+  4. Packaging & scripts validation (.pkgmeta dry-run ignore coverage, ci.yml, release.yml,
+     bash -n scripts/install-local.sh, pwsh syntax check for scripts/install-local.ps1 if available).
+  5. Full behavioral test suite (tests/run_tests.lua) executed via native lua5.1/luajit/lua
+     if present, or forced onto tests/lua51_engine.py when FAU_FORCE_PYTHON_VM=1.
 """
 
 from __future__ import annotations
@@ -125,7 +128,28 @@ def check_toc() -> None:
     if sorted(EXPECTED_LUA_FILES) != actual_lua:
         raise CheckFailure(f"Unlisted or missing .lua files in {ADDON_DIR}: actual={actual_lua}")
 
-    print(f"[PASS] TOC check: Interface 16001, v0.1.1, CurseForge ID, OptionalDeps, SavedVariables, IconTexture, AddonCompartmentFunc, {len(EXPECTED_LIBS)} Libs + {len(EXPECTED_LUA_FILES)} addon files in exact load order")
+    version = directives.get("Version", "")
+    if not version:
+        raise CheckFailure("Missing '## Version:' directive in TOC")
+
+    core_src = (ADDON_DIR / "Core.lua").read_text(encoding="utf-8")
+    core_match = re.search(r'DEFAULT_VERSION\s*=\s*"([^"]+)"', core_src)
+    if not core_match:
+        raise CheckFailure("Missing DEFAULT_VERSION literal in Core.lua")
+    core_version = core_match.group(1)
+
+    changelog_src = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    cl_match = re.search(r"^##\s+\[v?([^\]]+)\]", changelog_src, flags=re.MULTILINE)
+    if not cl_match:
+        raise CheckFailure("Missing top version heading '## [vX.Y.Z]' in CHANGELOG.md")
+    cl_version = cl_match.group(1)
+
+    if not (version == core_version == cl_version):
+        raise CheckFailure(
+            f"Version mismatch: TOC={version!r}, Core.lua={core_version!r}, CHANGELOG.md={cl_version!r}"
+        )
+
+    print(f"[PASS] TOC check: Interface 16001, v{version} (parity: TOC/Core/CHANGELOG), CurseForge ID, OptionalDeps, SavedVariables, IconTexture, AddonCompartmentFunc, {len(EXPECTED_LIBS)} Libs + {len(EXPECTED_LUA_FILES)} addon files in exact load order")
 
 
 def check_vendored_libs() -> None:
@@ -355,9 +379,31 @@ def check_packaging_and_scripts() -> None:
         if not (REPO_ROOT / req_doc).is_file():
             raise CheckFailure(f"Missing required repository file: {req_doc}")
 
+    ignored_entries: Set[str] = set()
+    in_ignore = False
+    for raw_line in pkgmeta.splitlines():
+        if raw_line.strip().startswith("ignore:"):
+            in_ignore = True
+            continue
+        if in_ignore:
+            if raw_line.startswith("  - ") or raw_line.startswith("- "):
+                ignored_entries.add(raw_line.split("- ", 1)[1].strip())
+            elif raw_line.strip() and not raw_line.startswith(" "):
+                in_ignore = False
+
+    allowed_packaged = {".git", ".pkgmeta", "ForeverAuctionUpgrades", "LICENSE"}
+    unignored_root = []
+    for entry in sorted(REPO_ROOT.iterdir(), key=lambda p: p.name):
+        if entry.name not in allowed_packaged and entry.name not in ignored_entries:
+            unignored_root.append(entry.name)
+    if unignored_root:
+        raise CheckFailure(f"Top-level path(s) missing from .pkgmeta ignore list: {unignored_root}")
+
     ci_wf = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     if "tests/test_addon.py" not in ci_wf:
         raise CheckFailure("ci.yml missing tests/test_addon.py execution")
+    if "FAU_FORCE_PYTHON_VM=1" not in ci_wf:
+        raise CheckFailure("ci.yml missing FAU_FORCE_PYTHON_VM=1 dual-runtime test step")
 
     wf = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     if "tests/test_addon.py" not in wf:
@@ -376,7 +422,22 @@ def check_packaging_and_scripts() -> None:
     if not os.access(sh_path, os.X_OK):
         raise CheckFailure("scripts/install-local.sh is not executable (+x)")
 
-    print("[PASS] Packaging (.pkgmeta incl. assets ignore, release.yml) & scripts/install-local.sh (bash -n, +x)")
+    ps1_path = REPO_ROOT / "scripts" / "install-local.ps1"
+    pwsh_bin = shutil.which("pwsh")
+    if pwsh_bin:
+        ps_cmd = (
+            f"$errors = $null; "
+            f"[System.Management.Automation.Language.Parser]::ParseFile('{ps1_path}', [ref]$null, [ref]$errors) | Out-Null; "
+            f"if ($errors -and $errors.Count -gt 0) {{ $errors | ForEach-Object {{ Write-Error $_.Message }}; exit 1 }}"
+        )
+        ps_res = subprocess.run([pwsh_bin, "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True)
+        if ps_res.returncode != 0:
+            raise CheckFailure(f"pwsh syntax check failed on scripts/install-local.ps1: {ps_res.stderr.strip()}")
+        print("[PASS] PowerShell check: scripts/install-local.ps1 parsed cleanly via pwsh")
+    else:
+        print("[INFO] pwsh not installed; skipping scripts/install-local.ps1 syntax check")
+
+    print("[PASS] Packaging (.pkgmeta dry-run ignore coverage, ci.yml, release.yml) & scripts/install-local.sh (bash -n, +x)")
 
 
 def check_media_and_assets() -> None:
@@ -424,7 +485,8 @@ def check_media_and_assets() -> None:
 
 def run_behavioral_tests() -> None:
     test_script = REPO_ROOT / "tests" / "run_tests.lua"
-    native_lua = shutil.which("lua5.1") or shutil.which("luajit") or shutil.which("lua")
+    force_py_vm = os.environ.get("FAU_FORCE_PYTHON_VM", "") == "1"
+    native_lua = None if force_py_vm else (shutil.which("lua5.1") or shutil.which("luajit") or shutil.which("lua"))
     if native_lua:
         print(f"[INFO] Running tests/run_tests.lua with native interpreter: {native_lua}")
         res = subprocess.run([native_lua, str(test_script)], cwd=str(REPO_ROOT), capture_output=True, text=True)
@@ -434,7 +496,8 @@ def run_behavioral_tests() -> None:
         if res.returncode != 0:
             raise CheckFailure(f"Native Lua test suite failed with exit code {res.returncode}")
     else:
-        print("[INFO] No native lua/lua5.1/luajit binary installed; executing tests/run_tests.lua via strict Python Lua 5.1 VM (tests/lua51_engine.py)")
+        reason = "FAU_FORCE_PYTHON_VM=1" if force_py_vm else "No native lua/lua5.1/luajit binary installed"
+        print(f"[INFO] {reason}; executing tests/run_tests.lua via strict Python Lua 5.1 VM (tests/lua51_engine.py)")
         vm = LuaVM(base_dir=str(REPO_ROOT))
         vm.run_file(str(test_script))
 

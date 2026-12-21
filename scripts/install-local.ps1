@@ -142,9 +142,25 @@ if (-not (Test-Path -LiteralPath $AddOnsDir -PathType Container)) {
 
 if (Test-Path -LiteralPath $TargetPath) {
     if (Test-IsReparsePoint -Path $TargetPath) {
-        [System.IO.Directory]::Delete($TargetPath, $false)
-        New-Item -ItemType Junction -Path $TargetPath -Target $SourceDir | Out-Null
-        Write-Host "Updated junction: $TargetPath -> $SourceDir"
+        $existingItem = Get-Item -LiteralPath $TargetPath -Force
+        $existingTarget = $existingItem.Target
+        if ($existingTarget -is [array]) {
+            $existingTarget = $existingTarget[0]
+        }
+        $resolvedSource = [System.IO.Path]::GetFullPath($SourceDir).TrimEnd("\", "/")
+        $resolvedExisting = if ($existingTarget) {
+            [System.IO.Path]::GetFullPath($existingTarget).TrimEnd("\", "/")
+        } else {
+            ""
+        }
+        if ($resolvedExisting -and $resolvedExisting.Equals($resolvedSource, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Write-Host "Already linked: $TargetPath -> $resolvedSource"
+        }
+        else {
+            [System.IO.Directory]::Delete($TargetPath, $false)
+            New-Item -ItemType Junction -Path $TargetPath -Target $SourceDir | Out-Null
+            Write-Host "Updated junction: $TargetPath -> $SourceDir"
+        }
     }
     elseif ($Force) {
         Remove-Item -LiteralPath $TargetPath -Recurse -Force

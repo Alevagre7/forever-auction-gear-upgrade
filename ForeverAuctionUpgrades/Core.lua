@@ -6,7 +6,7 @@ NS.ADDON_NAME = ADDON_NAME
 NS.ICON_TEXTURE = "Interface\\AddOns\\ForeverAuctionUpgrades\\Media\\Icon"
 NS.EMBLEM_TEXTURE = "Interface\\AddOns\\ForeverAuctionUpgrades\\Media\\Emblem"
 
-local DEFAULT_VERSION = "0.1.1"
+local DEFAULT_VERSION = "0.2.0"
 
 local function readAddonVersion()
     if C_AddOns and type(C_AddOns.GetAddOnMetadata) == "function" then

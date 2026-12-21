@@ -42,8 +42,10 @@ Find the cheapest, best-value, or biggest leveling gear upgrades currently liste
   - **Best Value (`VALUE`):** Lowest gold per upgrade point (`costPerGain` / *GR más barato*).
   - **Biggest Gain (`GAIN`):** Highest raw upgrade score increase first.
 - **Vendor-Cheaper Warnings & Wish List Starring:** Flags auctions priced higher than an NPC vendor (`FLB.GetSources()`) with an orange `!` badge and tooltip warning, and highlights Wish List items with a gold `*` badge.
-- **Safe, Confirmation-Gated Purchasing:** Clicking a row focuses it in the Auction House (and resolves exact buyout/auction details if estimated). Purchasing **always** requires an explicit click on Blizzard's confirmation dialog (`StaticPopupDialogs`) before calling `C_AuctionHouse.PlaceBid`—never automated.
-- **Live Re-Scoring:** Subscribes to `FLB.OnChanged` and `FLB.OnWishListChanged` to re-evaluate cached scan results immediately when your gear, spec, or wish list changes—no rescan required.
+- **Safe, Confirmation-Gated Purchasing:** Clicking a row focuses it in the Auction House (ascending Buyout/Price sort) and resolves exact buyout/auction details if estimated. Purchasing **always** requires an explicit click on Blizzard's confirmation dialog (`StaticPopupDialogs`) before `PurchaseFlow.lua` calls `C_AuctionHouse.PlaceBid`—never automated.
+- **Live Re-Scoring & Header Telemetry:** Subscribes to `FLB.OnChanged` and `FLB.OnWishListChanged` via `ItemIntel.lua` to re-evaluate cached scan results immediately without rescanning, and displays cached `% BiS` / Hit / Expertise / Defense telemetry in the header.
+- **Upgrade Basket, Quick Presets & Ignore/Snooze:** Greedy multi-slot budget planner (`B` marker + `/fau basket`), Quick Filter Presets (`default`, `cheap`, `bis5`, `weapons`, `armor`), per-character ignore (`Right-Click`) / session snooze (`Shift+Right-Click`), wallet affordability dimming + `Can Afford` toggle, `Multi-Spec` breakdown, clickable column headers with visible `Lvl` column, `Shift-Click` chat link / `Ctrl-Click` dress-up, rich source/rep-safe tooltips, stale-filter hints, and session price deltas.
+- **Optional Auctionator Soft Integration:** When Auctionator is installed (`Auctionator.API.v1`), displays `vs Market` deal deltas/age in tooltips, opportunistically reads fresh full-scan replicate snapshots (never triggering `ReplicateItems()` cooldowns), and enables a `Send to Auctionator` Shopping export button. Zero hard dependency.
 
 ---
 
@@ -76,6 +78,9 @@ Both `/fau` and `/foreverah` are supported:
 | `/fau wishlist` | Scan only items on your Forever Leveling BiS wish list (API v6+) |
 | `/fau minimap` | Show or hide the minimap launcher icon (`LibDBIcon-1.0`) |
 | `/fau clearcache` | Clear the persistent random-suffix link cache (`ForeverAuctionUpgradesDB.suffixCache`) |
+| `/fau clearignore [session]` | Clear per-character ignored items (or session-only snoozed items with `session`) |
+| `/fau basket` | Print the current Upgrade Basket plan (top non-conflicting picks within budget) |
+| `/fau presets [key]` | List Quick Filter Presets or apply one (`default`, `cheap`, `bis5`, `weapons`, `armor`) |
 | `/fau reset` | Reset all filter and sort options back to defaults |
 | `/fau debug` | Print diagnostic info (addon version, FLB API version, spec, `scanMode`, `detailLimit`, and latest scan telemetry) |
 | `/fau help` | Display available slash commands in chat |
@@ -175,7 +180,7 @@ Packaging and publishing are automated via `.pkgmeta` and `.github/workflows/rel
 Because the addon source lives inside the `ForeverAuctionUpgrades/` subdirectory of this repository, `.pkgmeta` sets:
 - `package-as: ForeverAuctionUpgrades`
 - `move-folders:` mapping `ForeverAuctionUpgrades/ForeverAuctionUpgrades: ForeverAuctionUpgrades`
-- `ignore:` excluding `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `assets`, `scripts`, `tests`, `.github`, and `.gitignore` (while packaging `ForeverAuctionUpgrades/Libs/`, `ForeverAuctionUpgrades/Media/*.tga`, `Minimap.lua`, and copying `LICENSE` into the release zip)
+- `ignore:` excluding `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `GLOSSARY.md`, `docs`, `assets`, `scripts`, `tests`, `.github`, and `.gitignore` (while packaging `ForeverAuctionUpgrades/Libs/`, `ForeverAuctionUpgrades/Media/*.tga`, `Minimap.lua`, and copying `LICENSE` into the release zip)
 
 This guarantees the published `.zip` archive extracts cleanly as `ForeverAuctionUpgrades/ForeverAuctionUpgrades.toc` at the zip root with no development files included.
 
@@ -227,8 +232,13 @@ GitHub Actions (`.github/workflows/release.yml`) will automatically:
 ├── .pkgmeta                        # CurseForge / packager layout & ignore rules
 ├── CHANGELOG.md                    # Release history
 ├── CONTRIBUTING.md                 # Local dev setup, coding standards & PR guide
+├── GLOSSARY.md                     # Domain & design vocabulary (excluded from release zip)
 ├── LICENSE                         # MIT License (Copyright (c) 2026 Alevagre7)
 ├── README.md
+├── docs/adr/                       # Architecture decision records (excluded from release zip)
+│   ├── 0001-confirmation-gated-purchasing.md
+│   ├── 0002-runtime-only-flb-api.md
+│   └── 0003-side-docked-panel.md
 ├── assets/                         # GitHub / CurseForge branding PNGs (excluded from release zip)
 │   ├── banner.png                  # 1280x720 hero banner
 │   ├── curseforge-logo.png         # 400x400 CurseForge project logo
@@ -246,11 +256,15 @@ GitHub Actions (`.github/workflows/release.yml`) will automatically:
 │   │   ├── Icon.tga                # 128x128 uncompressed 32-bit RGBA in-game icon
 │   │   └── Emblem.tga              # 64x64 uncompressed 32-bit RGBA compact emblem
 │   ├── ForeverAuctionUpgrades.toc  # Interface: 16001, OptionalDeps: ForeverLevelingBiS
-│   ├── Core.lua                    # Options, SavedVariables, callbacks, Addon Compartment, /fau
-│   ├── Character.lua               # ForeverLevelingBiS_API bridge, server-side slot/class filters
-│   ├── Evaluator.lua               # Upgrade scoring, memoization, sorting, dedupe, vendor & WL badges
-│   ├── Scanner.lua                 # 2-stage throttled scanner, FLB pre-prune, persistent suffix cache
-│   ├── Minimap.lua                 # LibDataBroker-1.1 + LibDBIcon-1.0 minimap icon (EllesmereUI)
-│   └── UI.lua                      # Side-docked AH panel, reopen button, dropdowns, safe buying
+│   ├── Core.lua                    # Options, SavedVariables, presets, ignore/snapshots, /fau
+│   ├── SuffixCache.lua             # Persistent LRU random-suffix link cache (injected table)
+│   ├── ItemIntel.lua               # Runtime-only ForeverLevelingBiS_API v4–v8 adapter & caches
+│   ├── Character.lua               # Class armor/weapon/slot rules & server-side filters
+│   ├── Evaluator.lua               # Scoring, epoch memoization, Upgrade Basket, market deltas
+│   ├── PurchaseFlow.lua            # Exact-listing resolution, AH focus, popup-gated PlaceBid
+│   ├── Scanner.lua                 # 2-stage throttled scanner, replicate reuse, WL summary
+│   ├── Session.lua                 # Headless scan/eval session state, alerts, Auctionator export
+│   ├── Minimap.lua                 # Pure LibDataBroker-1.1 + LibDBIcon-1.0 adapter
+│   └── UI.lua                      # Side-docked panel, FilterMenu, smart docking, rich tooltips
 └── tests/                          # Automated Lua 5.1 static, asset & behavioral test suite
 ```

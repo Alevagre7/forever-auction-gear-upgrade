@@ -18,5 +18,11 @@ jobs:
         with:
           python-version: "3.x"
 
-      - name: Run Addon Test Suite
+      - name: Install Lua 5.1
+        run: sudo apt-get update && sudo apt-get install -y lua5.1
+
+      - name: Run Addon Test Suite (native Lua 5.1)
         run: PYTHONDONTWRITEBYTECODE=1 python3 tests/test_addon.py
+
+      - name: Run Addon Test Suite (strict Python Lua 5.1 VM)
+        run: FAU_FORCE_PYTHON_VM=1 PYTHONDONTWRITEBYTECODE=1 python3 tests/test_addon.py

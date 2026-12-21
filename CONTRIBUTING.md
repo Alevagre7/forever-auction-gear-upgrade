@@ -31,7 +31,20 @@ Before opening a pull request, run the full static, contract, asset, and behavio
 PYTHONDONTWRITEBYTECODE=1 python3 tests/test_addon.py
 ```
 
-If you have native Lua 5.1 / LuaJIT installed, you can also run `tests/run_tests.lua` directly.
+CI installs native `lua5.1` and runs **both** native Lua 5.1 and the strict Python VM fallback:
+
+```bash
+FAU_FORCE_PYTHON_VM=1 PYTHONDONTWRITEBYTECODE=1 python3 tests/test_addon.py
+```
+
+## Architecture & Vocabulary
+
+- **[`GLOSSARY.md`](GLOSSARY.md):** Shared domain terms and codebase-design vocabulary (`module`, `interface`, `implementation`, `depth`, `deep`, `shallow`, `seam`, `adapter`, `leverage`, `locality`).
+- **Architecture Decision Records (`docs/adr/`):**
+  - [`0001-confirmation-gated-purchasing.md`](docs/adr/0001-confirmation-gated-purchasing.md) — `C_AuctionHouse.PlaceBid` only inside `StaticPopupDialogs[...].OnAccept` (`PurchaseFlow.lua`).
+  - [`0002-runtime-only-flb-api.md`](docs/adr/0002-runtime-only-flb-api.md) — Runtime-only `ForeverLevelingBiS_API` (v4–v8), never passing `carried = true`.
+  - [`0003-side-docked-panel.md`](docs/adr/0003-side-docked-panel.md) — Side-docked panel + reopen button coexisting with Auctionator/TSM.
+- **10-Module Addon Layout (`ForeverAuctionUpgrades/`):** `Core.lua`, `SuffixCache.lua`, `ItemIntel.lua`, `Character.lua`, `Evaluator.lua`, `PurchaseFlow.lua`, `Scanner.lua`, `Session.lua`, `Minimap.lua`, `UI.lua`.
 
 ## Coding Standards & Safety Rules
 

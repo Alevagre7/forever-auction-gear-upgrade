@@ -2,7 +2,7 @@
 ## Title: Forever Auction Upgrades
 ## Notes: Scans the Auction House for gear upgrades using Forever Leveling BiS.
 ## Author: Alevagre7
-## Version: 0.1.1
+## Version: 0.2.0
 ## IconTexture: Interface\AddOns\ForeverAuctionUpgrades\Media\Icon
 ## AddonCompartmentFunc: ForeverAuctionUpgrades_OnAddonCompartmentClick
 ## Category: Auctions

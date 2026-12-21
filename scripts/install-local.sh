@@ -102,26 +102,48 @@ detect_wow_path() {
   return 1
 }
 
+canonicalize_path() {
+  local p="$1"
+  if command -v readlink >/dev/null 2>&1 && readlink -f "$p" >/dev/null 2>&1; then
+    readlink -f "$p"
+  elif [[ -d "$p" ]]; then
+    (cd "$p" && pwd -P)
+  else
+    local dir base
+    dir="$(dirname "$p")"
+    base="$(basename "$p")"
+    if [[ -d "$dir" ]]; then
+      printf '%s/%s\n' "$(cd "$dir" && pwd -P)" "$base"
+    else
+      printf '%s\n' "$p"
+    fi
+  fi
+}
+
 resolve_addons_dir() {
   local raw="${1%/}"
+  local abs="$raw"
+  if [[ -d "$raw" ]]; then
+    abs="$(canonicalize_path "$raw")"
+  fi
 
-  if [[ "$raw" == */Interface/AddOns ]]; then
-    printf '%s\n' "$raw"
+  if [[ "$abs" == */Interface/AddOns || "$abs" == "Interface/AddOns" ]]; then
+    printf '%s\n' "$abs"
     return 0
   fi
 
-  if [[ "$raw" == */_forever_ || "$raw" == "_forever_" ]]; then
-    printf '%s/Interface/AddOns\n' "$raw"
+  if [[ "$abs" == */_forever_ || "$abs" == "_forever_" ]]; then
+    printf '%s/Interface/AddOns\n' "$abs"
     return 0
   fi
 
-  if [[ -d "${raw}/_forever_" ]]; then
-    printf '%s/_forever_/Interface/AddOns\n' "$raw"
+  if [[ -d "${abs}/_forever_" ]]; then
+    printf '%s/_forever_/Interface/AddOns\n' "$abs"
     return 0
   fi
 
-  if [[ -d "${raw}/Interface/AddOns" ]]; then
-    printf '%s/Interface/AddOns\n' "$raw"
+  if [[ -d "${abs}/Interface/AddOns" ]]; then
+    printf '%s/Interface/AddOns\n' "$abs"
     return 0
   fi
 
@@ -165,13 +187,14 @@ fi
 mkdir -p "$ADDONS_DIR"
 
 if [[ -L "$TARGET_PATH" ]]; then
-  CURRENT_TARGET="$(readlink "$TARGET_PATH")"
-  if [[ "$CURRENT_TARGET" == "$SOURCE_DIR" ]]; then
-    echo "Already linked: ${TARGET_PATH} -> ${SOURCE_DIR}"
+  CURRENT_TARGET="$(canonicalize_path "$TARGET_PATH")"
+  CANONICAL_SOURCE="$(canonicalize_path "$SOURCE_DIR")"
+  if [[ "$CURRENT_TARGET" == "$CANONICAL_SOURCE" ]]; then
+    echo "Already linked: ${TARGET_PATH} -> ${CANONICAL_SOURCE}"
   else
     rm "$TARGET_PATH"
-    ln -s "$SOURCE_DIR" "$TARGET_PATH"
-    echo "Updated symlink: ${TARGET_PATH} -> ${SOURCE_DIR}"
+    ln -s "$CANONICAL_SOURCE" "$TARGET_PATH"
+    echo "Updated symlink: ${TARGET_PATH} -> ${CANONICAL_SOURCE}"
   fi
 elif [[ -e "$TARGET_PATH" ]]; then
   if [[ "$FORCE" -eq 1 ]]; then
