@@ -590,9 +590,11 @@ function UI:UpdateInfoStrip()
     if NS.Session and type(NS.Session.GetBasketPlan) == "function" then
         local basket = NS.Session:GetBasketPlan()
         if type(basket) == "table" and type(basket.items) == "table" and #basket.items > 0 then
+            local count = #basket.items
             parts[#parts + 1] = string.format(
-                "|cff66ddffBasket: %d items · %s · +%.1f gain|r",
-                #basket.items,
+                "|cff66ddffBasket: %d %s · %s · +%.1f gain|r",
+                count,
+                count == 1 and "item" or "items",
                 FormatCopper(basket.totalCost or 0),
                 tonumber(basket.totalGain) or 0
             )
@@ -2038,7 +2040,7 @@ function UI:BuildFrame()
     local actionBar = CreateFrame("Frame", nil, panel, "BackdropTemplate")
     SafeCall(actionBar, "SetPoint", "TOPLEFT", controls, "BOTTOMLEFT", 0, -4)
     SafeCall(actionBar, "SetPoint", "TOPRIGHT", controls, "BOTTOMRIGHT", 0, -4)
-    SafeCall(actionBar, "SetHeight", 68)
+    SafeCall(actionBar, "SetHeight", 72)
     SetBackdropSafe(actionBar, BACKDROP_BOX, 0.08, 0.08, 0.10, 0.90, 0.28, 0.28, 0.34, 0.9)
     self.actionBar = actionBar
 
@@ -2077,7 +2079,7 @@ function UI:BuildFrame()
         SetOption("canAffordOnly", checked)
         UI:RenderResults()
     end)
-    SafeCall(self.canAffordCheck, "SetPoint", "TOPLEFT", actionBar, "TOPLEFT", 6, -29)
+    SafeCall(self.canAffordCheck, "SetPoint", "TOPLEFT", actionBar, "TOPLEFT", 6, -30)
 
     self.multiSpecCheck = CreateCheckOption(actionBar, "Multi-Spec", function(checked)
         SetOption("multiSpec", checked)
@@ -2090,7 +2092,7 @@ function UI:BuildFrame()
     end)
     SafeCall(self.presetsButton, "SetPoint", "LEFT", self.multiSpecCheck, "RIGHT", 70, 0)
 
-    self.exportAuctionatorButton = CreateSmallButton(actionBar, 128, 20, "Send to Auctionator", function()
+    self.exportAuctionatorButton = CreateSmallButton(actionBar, 138, 20, "Send to Auctionator", function()
         if NS.Session and type(NS.Session.ExportToAuctionator) == "function" then
             local ok, countOrErr = NS.Session:ExportToAuctionator()
             if ok then
@@ -2100,7 +2102,7 @@ function UI:BuildFrame()
             end
         end
     end)
-    SafeCall(self.exportAuctionatorButton, "SetPoint", "RIGHT", actionBar, "RIGHT", -6, 5)
+    SafeCall(self.exportAuctionatorButton, "SetPoint", "TOPRIGHT", actionBar, "TOPRIGHT", -6, -31)
     SafeCall(self.exportAuctionatorButton, "Hide")
 
     self.statusText = CreateLabel(actionBar, "GameFontHighlightSmall", "Open the Auction House to scan", "LEFT")
