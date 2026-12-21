@@ -205,7 +205,7 @@ def check_packaging_and_scripts() -> None:
         raise CheckFailure(".pkgmeta missing 'package-as: ForeverAuctionUpgrades'")
     if "ForeverAuctionUpgrades/ForeverAuctionUpgrades: ForeverAuctionUpgrades" not in pkgmeta:
         raise CheckFailure(".pkgmeta missing move-folders mapping 'ForeverAuctionUpgrades/ForeverAuctionUpgrades: ForeverAuctionUpgrades'")
-    for ignored in ("README.md", "CHANGELOG.md", "CONTRIBUTING.md", "scripts", "tests", "assets", ".github", ".gitignore"):
+    for ignored in ("README.md", "CHANGELOG.md", "CONTRIBUTING.md", "GLOSSARY.md", "docs", "scripts", "tests", "assets", ".github", ".gitignore"):
         if f"- {ignored}" not in pkgmeta:
             raise CheckFailure(f".pkgmeta should ignore '{ignored}'")
     if "- Media" in pkgmeta or "ForeverAuctionUpgrades/Media" in pkgmeta:

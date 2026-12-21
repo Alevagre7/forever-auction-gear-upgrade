@@ -86,7 +86,8 @@ function Minimap:Init()
                     if not tooltip or type(tooltip.AddLine) ~= "function" then
                         return
                     end
-                    tooltip:AddLine("Forever Auction Upgrades v" .. tostring(NS.VERSION or "0.1.1"), 1, 0.82, 0)
+                    local versionSuffix = (NS.VERSION and NS.VERSION ~= "") and (" v" .. tostring(NS.VERSION)) or ""
+                    tooltip:AddLine("Forever Auction Upgrades" .. versionSuffix, 1, 0.82, 0)
                     tooltip:AddLine("Left-click: Toggle Upgrade Finder", 1, 1, 1)
                     tooltip:AddLine("Right-click: Scan Auction House (when open)", 0.8, 0.8, 0.8)
                 end,

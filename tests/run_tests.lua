@@ -2055,6 +2055,266 @@ test("I3: Uncapped Depth (All >80), explicit cap telemetry, FLB base-item pre-pr
     NSReload.Scanner:Cancel()
 end)
 
+-- J. Milestone 1: Unified Options (C1), FLB.UPGRADE_GAIN fix, AutoLevel clamp, Per-Char isolation, UI/Character fixes
+test("J1: FLB.UPGRADE_GAIN propagates through UI:BuildEvalOptions() -> Evaluator when minGain is unset", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    assertEq(NS.GetOption("minGain"), nil, "minGain must default to nil so FLB.UPGRADE_GAIN is respected")
+    assertEq(NS.UI:BuildEvalOptions().minGain, nil, "UI:BuildEvalOptions must NOT force 0.05 when minGain is unset")
+
+    NS.UI.rawListings = {
+        { itemID = 1001, buyoutCopper = 10000, auctionID = 1, isEstimate = false }, -- gain 2.0
+        { itemID = 1002, buyoutCopper = 20000, auctionID = 2, isEstimate = false }, -- gain 5.0
+        { itemID = 1003, buyoutCopper = 30000, auctionID = 3, isEstimate = false }, -- gain 10.0
+        { itemID = 1007, buyoutCopper = 5000, auctionID = 4, isEstimate = false },  -- gain 0.02
+    }
+
+    -- FLB.UPGRADE_GAIN = 3.0 should exclude 1001 (2.0) and 1007 (0.02) via UI:RefreshResults()
+    ForeverLevelingBiS_API.UPGRADE_GAIN = 3.0
+    NS.UI:RefreshResults()
+    assertEq(#NS.UI.results, 2, "UI:RefreshResults should honor FLB.UPGRADE_GAIN=3.0 when minGain is unset")
+
+    -- FLB omits UPGRADE_GAIN -> fallback to 0.05 (excludes 1007 at 0.02, includes 1001/1002/1003)
+    ForeverLevelingBiS_API.UPGRADE_GAIN = nil
+    NS.UI:RefreshResults()
+    assertEq(#NS.UI.results, 3, "Should fall back to 0.05 when FLB.UPGRADE_GAIN is nil")
+
+    -- Explicit user minGain via EditBox overrides FLB.UPGRADE_GAIN
+    ForeverLevelingBiS_API.UPGRADE_GAIN = 3.0
+    NS.UI.minGainEdit:SetText("0.01")
+    NS.UI.minGainEdit:GetScript("OnEnterPressed")(NS.UI.minGainEdit)
+    assertEq(NS.GetOption("minGain"), 0.01)
+    assertEq(NS.UI:BuildEvalOptions().minGain, 0.01)
+    assertEq(#NS.UI.results, 4, "Explicit minGain=0.01 must include 1007 even when FLB.UPGRADE_GAIN=3.0")
+
+    -- Clearing EditBox resets minGain to nil (re-inheriting FLB.UPGRADE_GAIN)
+    NS.UI.minGainEdit:SetText("")
+    NS.UI.minGainEdit:GetScript("OnEditFocusLost")(NS.UI.minGainEdit)
+    assertEq(NS.GetOption("minGain"), nil)
+    assertEq(#NS.UI.results, 2, "Clearing minGain must restore FLB.UPGRADE_GAIN=3.0 inheritance")
+
+    -- Explicit minGain reset by NS.ResetOptions()
+    NS.SetOption("minGain", 8.0)
+    assertEq(NS.GetOption("minGain"), 8.0)
+    NS.ResetOptions()
+    assertEq(NS.GetOption("minGain"), nil, "ResetOptions must clear minGain back to nil")
+end)
+
+test("J2: NS.ComputeAutoLevelRange clamping & Scanner using minLevelOffset instead of hardcoded -10", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local mn, mx = NS.ComputeAutoLevelRange(40, 0, 10)
+    assertEq(mn, 30); assertEq(mx, 40)
+
+    mn, mx = NS.ComputeAutoLevelRange(5, 0, 10)
+    assertEq(mn, 1); assertEq(mx, 5)
+
+    mn, mx = NS.ComputeAutoLevelRange(58, 5, 10)
+    assertEq(mn, 48); assertEq(mx, 60)
+
+    mn, mx = NS.ComputeAutoLevelRange(75, 5, 10)
+    assertEq(mn, 60); assertEq(mx, 60)
+
+    mn, mx = NS.ComputeAutoLevelRange(0, -3, -5)
+    assertEq(mn, 1); assertEq(mx, 1)
+
+    -- Scanner honors custom minLevelOffset and clamps maxLevel <= 60
+    Mock.playerLevel = 58
+    NS.SetOption("minLevelOffset", 5)
+    NS.Scanner:StartBrowseScan({ lookAheadLevels = 10 }, nil, function() end)
+    assertEq(Mock.browseQueries[1].minLevel, 53, "Scanner must use configured minLevelOffset=5 (not hardcoded 10)")
+    assertEq(Mock.browseQueries[1].maxLevel, 60, "Scanner must clamp maxLevel <= 60")
+    NS.Scanner:Cancel()
+end)
+
+test("J3: CHAR_OPTION_KEYS per-character isolation across alts", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Main character settings
+    NS.SetOption("maxGold", 25.5)
+    NS.SetOption("specLine", 2)
+    NS.SetOption("slotFilter", "HEAD")
+    NS.SetOption("autoLevel", false)
+    NS.SetOption("manualMinLevel", 20)
+    NS.SetOption("manualMaxLevel", 35)
+    NS.SetOption("lookAheadLevels", 5)
+
+    -- Account-wide settings
+    NS.SetOption("scanMode", "EXACT")
+    NS.SetOption("sortMode", "GAIN")
+    NS.SetOption("minQuality", 3)
+    NS.SetOption("detailLimit", 200)
+    NS.SetOption("dedupeByItem", false)
+
+    -- Save main's per-char table and switch to a brand-new alt
+    local mainCharDB = ForeverAuctionUpgradesCharDB
+    ForeverAuctionUpgradesCharDB = {}
+
+    assertEq(NS.GetOption("maxGold"), 0, "Alt should get default maxGold")
+    assertEq(NS.GetOption("specLine"), 1, "Alt should get default specLine")
+    assertEq(NS.GetOption("slotFilter"), "ALL", "Alt should get default slotFilter")
+    assertEq(NS.GetOption("autoLevel"), true, "Alt should get default autoLevel")
+    assertEq(NS.GetOption("manualMinLevel"), 1, "Alt should get default manualMinLevel")
+    assertEq(NS.GetOption("manualMaxLevel"), 60, "Alt should get default manualMaxLevel")
+    assertEq(NS.GetOption("lookAheadLevels"), 0, "Alt should get default lookAheadLevels")
+
+    -- Account-wide options remain shared
+    assertEq(NS.GetOption("scanMode"), "EXACT", "scanMode is account-wide")
+    assertEq(NS.GetOption("sortMode"), "GAIN", "sortMode is account-wide")
+    assertEq(NS.GetOption("minQuality"), 3, "minQuality is account-wide")
+    assertEq(NS.GetOption("detailLimit"), 200, "detailLimit is account-wide")
+    assertEq(NS.GetOption("dedupeByItem"), false, "dedupeByItem is account-wide")
+
+    -- Mutating alt does not affect main
+    NS.SetOption("maxGold", 2.25)
+    ForeverAuctionUpgradesCharDB = mainCharDB
+    assertEq(NS.GetOption("maxGold"), 25.5, "Main's maxGold must be isolated from alt")
+    assertEq(NS.GetOption("slotFilter"), "HEAD", "Main's slotFilter must be isolated from alt")
+end)
+
+test("J4: UI decimal maxGold parsing and manual Min <= Max level clamping", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Decimal maxGold: "0.5" -> 5000 copper
+    NS.UI.maxGoldEdit:SetText("0.5")
+    NS.UI.maxGoldEdit:GetScript("OnEnterPressed")(NS.UI.maxGoldEdit)
+    assertEq(NS.GetOption("maxGold"), 0.5)
+    assertEq(NS.UI:BuildScanOptions().maxBudgetCopper, 5000)
+    assertEq(NS.UI:BuildEvalOptions().maxBudgetCopper, 5000)
+
+    -- Decimal maxGold: "1.25" -> 12500 copper
+    NS.UI.maxGoldEdit:SetText("1.25")
+    NS.UI.maxGoldEdit:GetScript("OnEditFocusLost")(NS.UI.maxGoldEdit)
+    assertEq(NS.GetOption("maxGold"), 1.25)
+    assertEq(NS.UI:BuildScanOptions().maxBudgetCopper, 12500)
+
+    -- Negative / non-numeric maxGold clamps to 0
+    NS.UI.maxGoldEdit:SetText("-3.5")
+    NS.UI.maxGoldEdit:GetScript("OnEnterPressed")(NS.UI.maxGoldEdit)
+    assertEq(NS.GetOption("maxGold"), 0)
+
+    -- Manual Min <= Max clamping within [1, 60]
+    NS.SetOption("autoLevel", false)
+    NS.SetOption("manualMinLevel", 10)
+    NS.SetOption("manualMaxLevel", 30)
+
+    -- Pushing Min above Max raises Max to match
+    NS.UI.minLevelEdit:SetText("45")
+    NS.UI.minLevelEdit:GetScript("OnEnterPressed")(NS.UI.minLevelEdit)
+    assertEq(NS.GetOption("manualMinLevel"), 45)
+    assertEq(NS.GetOption("manualMaxLevel"), 45)
+    assertEq(NS.UI.maxLevelEdit:GetText(), "45")
+
+    -- Pushing Max below Min lowers Min to match
+    NS.UI.maxLevelEdit:SetText("20")
+    NS.UI.maxLevelEdit:GetScript("OnEditFocusLost")(NS.UI.maxLevelEdit)
+    assertEq(NS.GetOption("manualMinLevel"), 20)
+    assertEq(NS.GetOption("manualMaxLevel"), 20)
+    assertEq(NS.UI.minLevelEdit:GetText(), "20")
+
+    -- Out-of-bounds values clamp to [1, 60]
+    NS.UI.maxLevelEdit:SetText("99")
+    NS.UI.maxLevelEdit:GetScript("OnEnterPressed")(NS.UI.maxLevelEdit)
+    assertEq(NS.GetOption("manualMaxLevel"), 60)
+
+    NS.UI.minLevelEdit:SetText("0")
+    NS.UI.minLevelEdit:GetScript("OnEnterPressed")(NS.UI.minLevelEdit)
+    assertEq(NS.GetOption("manualMinLevel"), 1)
+end)
+
+test("J5: Character.lua level < 40 armor filters and non-dual-wield OFFHAND filtering", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local function armorSubs(classFile, maxLevel, slot)
+        local f = NS.Char:GetBrowseClassFilters(classFile, false, true, slot, maxLevel)
+        local set = {}
+        for i = 1, #f do
+            if f[i].classID == 4 then
+                set[f[i].subClassID] = true
+            end
+        end
+        return set
+    end
+
+    -- Level 39 excludes Mail (3) for Hunter/Shaman and Plate (4) for Warrior/Paladin
+    assertFalse(armorSubs("HUNTER", 39, "ALL")[3], "Hunter <40 must exclude Mail")
+    assertFalse(armorSubs("SHAMAN", 39, "ALL")[3], "Shaman <40 must exclude Mail")
+    assertFalse(armorSubs("WARRIOR", 39, "ALL")[4], "Warrior <40 must exclude Plate")
+    assertTrue(armorSubs("WARRIOR", 39, "ALL")[3], "Warrior <40 must still include Mail")
+    assertFalse(armorSubs("PALADIN", 39, "HEAD")[4], "Paladin HEAD <40 must exclude Plate")
+    assertFalse(armorSubs("PALADIN", 39, "CHEST")[4], "Paladin CHEST <40 must exclude Plate")
+
+    -- Level 40 includes Mail & Plate again
+    assertTrue(armorSubs("HUNTER", 40, "ALL")[3], "Hunter >=40 must include Mail")
+    assertTrue(armorSubs("SHAMAN", 40, "ALL")[3], "Shaman >=40 must include Mail")
+    assertTrue(armorSubs("WARRIOR", 40, "ALL")[4], "Warrior >=40 must include Plate")
+    assertTrue(armorSubs("PALADIN", 40, "ALL")[4], "Paladin >=40 must include Plate")
+
+    -- Non-dual-wield classes exclude 1H/OH weapons (classID=2) from OFFHAND
+    local nonDW = { "MAGE", "PRIEST", "WARLOCK", "DRUID", "PALADIN" }
+    for i = 1, #nonDW do
+        local cls = nonDW[i]
+        local off = NS.Char:GetBrowseClassFilters(cls, true, true, "OFFHAND")
+        for j = 1, #off do
+            assertTrue(off[j].classID ~= 2, cls .. " OFFHAND must exclude weapon classID=2")
+        end
+        assertTrue(#off >= 1, cls .. " OFFHAND must still include holdable/shield")
+    end
+    -- Paladin OFFHAND keeps Shield (6) and Holdable (0)
+    local palOff = NS.Char:GetBrowseClassFilters("PALADIN", true, true, "OFFHAND")
+    assertEq(#palOff, 2, "Paladin OFFHAND should have Shield + Holdable only")
+
+    -- Dual-wield classes keep 1H/OH weapons in OFFHAND
+    local dw = { "WARRIOR", "ROGUE", "HUNTER", "SHAMAN" }
+    for i = 1, #dw do
+        local cls = dw[i]
+        local off = NS.Char:GetBrowseClassFilters(cls, true, true, "OFFHAND")
+        local hasWeapon = false
+        for j = 1, #off do
+            if off[j].classID == 2 then hasWeapon = true end
+        end
+        assertTrue(hasWeapon, cls .. " OFFHAND must keep 1H/OH weapons")
+    end
+
+    -- Scanner forwards computed maxLevel to Character.lua (level 30 Warrior excludes Plate)
+    Mock.playerClass = "WARRIOR"
+    Mock.playerLevel = 30
+    NS.Scanner:StartBrowseScan({ lookAheadLevels = 0 }, nil, function() end)
+    local foundPlate = false
+    for i = 1, #Mock.browseQueries[1].itemClassFilters do
+        local flt = Mock.browseQueries[1].itemClassFilters[i]
+        if flt.classID == 4 and flt.subClassID == 4 then foundPlate = true end
+    end
+    assertFalse(foundPlate, "Scanner for Lv 30 Warrior must exclude Plate")
+    NS.Scanner:Cancel()
+end)
+
+test("J6: Core.lua NS.NormalizeScanMode migration, hookFLB pcall resilience, and Minimap NS.VERSION", function()
+    resetEnvironment()
+    -- Legacy SavedVariables with exactBuyoutsOnly=true and no scanMode
+    ForeverAuctionUpgradesDB = { options = { exactBuyoutsOnly = true } }
+    ForeverLevelingBiS_API.OnChanged = function() error("boom OnChanged") end
+    ForeverLevelingBiS_API.OnWishListChanged = function() error("boom OnWishListChanged") end
+    local NS = loadAddon()
+
+    assertEq(NS.GetOption("scanMode"), "EXACT", "Legacy exactBuyoutsOnly=true must migrate to scanMode=EXACT")
+    assertEq(NS.NormalizeScanMode("fast"), "FAST")
+    assertEq(NS.NormalizeScanMode({ fastScan = true }), "FAST")
+    assertEq(NS.NormalizeScanMode({ scanMode = "INVALID" }), "BALANCED")
+    assertEq(NS.NormalizeScanMode(nil), "BALANCED")
+
+    -- Verify Minimap tooltip uses NS.VERSION directly
+    local ttLines = {}
+    local ldbObj = Mock.ldbObjects["ForeverAuctionUpgrades"]
+    ldbObj.OnTooltipShow({ AddLine = function(_, line) table.insert(ttLines, line) end })
+    assertContains(ttLines[1], "v" .. NS.VERSION)
+end)
+
 -- ============================================================================
 -- Summary
 -- ============================================================================

@@ -160,9 +160,9 @@ Packaging and publishing are automated via `.pkgmeta` and `.github/workflows/rel
 1. Sign in to the [CurseForge Authors Console](https://authors.curseforge.com/) and create a new **World of Warcraft** addon project for **Forever Auction Upgrades**.
 2. Upload [`assets/curseforge-logo.png`](assets/curseforge-logo.png) (`400x400`) as the CurseForge project logo (and optionally [`assets/banner.png`](assets/banner.png) in your project description).
 3. In your CurseForge project's **Relations / Dependencies** settings, link **Forever Leveling BiS** (CurseForge Project ID **`1719370`**) as a required dependency.
-4. Copy your new CurseForge Project ID and uncomment `## X-Curse-Project-ID:` in `ForeverAuctionUpgrades/ForeverAuctionUpgrades.toc`:
+4. Copy your new CurseForge Project ID into `ForeverAuctionUpgrades/ForeverAuctionUpgrades.toc` (already configured as `1882999` for the official project):
    ```ini
-   ## X-Curse-Project-ID: <YOUR_PROJECT_ID>
+   ## X-Curse-Project-ID: 1882999
    ```
 5. Generate a CurseForge API token in your CurseForge author settings and add it to your GitHub repository:
    - **GitHub Repo → Settings → Secrets and variables → Actions → New repository secret**

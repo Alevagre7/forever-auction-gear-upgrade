@@ -6,6 +6,8 @@ NS.ADDON_NAME = ADDON_NAME
 NS.ICON_TEXTURE = "Interface\\AddOns\\ForeverAuctionUpgrades\\Media\\Icon"
 NS.EMBLEM_TEXTURE = "Interface\\AddOns\\ForeverAuctionUpgrades\\Media\\Emblem"
 
+local DEFAULT_VERSION = "0.1.1"
+
 local function readAddonVersion()
     if C_AddOns and type(C_AddOns.GetAddOnMetadata) == "function" then
         local v = C_AddOns.GetAddOnMetadata(ADDON_NAME, "Version")
@@ -18,7 +20,7 @@ local function readAddonVersion()
             return v
         end
     end
-    return "0.1.1"
+    return DEFAULT_VERSION
 end
 
 NS.VERSION = readAddonVersion()
@@ -30,7 +32,7 @@ NS.DEFAULTS = {
     manualMinLevel = 1,
     manualMaxLevel = 60,
     lookAheadLevels = 0,
-    minGain = 0.05,
+    -- minGain intentionally nil so Evaluator inherits FLB.UPGRADE_GAIN (fallback 0.05)
     minQuality = 2,
     includeWeapons = true,
     includeArmor = true,
@@ -44,6 +46,37 @@ NS.DEFAULTS = {
     specLine = 1,
     panelOpen = true,
 }
+
+local VALID_SCAN_MODES = {
+    FAST = true,
+    EXACT = true,
+    BALANCED = true,
+}
+
+function NS.NormalizeScanMode(input)
+    if type(input) == "string" then
+        local upper = string.upper(input)
+        if VALID_SCAN_MODES[upper] then
+            return upper
+        end
+        return "BALANCED"
+    end
+    if type(input) == "table" then
+        if type(input.scanMode) == "string" and input.scanMode ~= "" then
+            local upper = string.upper(input.scanMode)
+            if VALID_SCAN_MODES[upper] then
+                return upper
+            end
+        end
+        if input.exactBuyoutsOnly == true then
+            return "EXACT"
+        end
+        if input.fastScan == true then
+            return "FAST"
+        end
+    end
+    return "BALANCED"
+end
 
 -- Options stored per-character so alts keep their own spec, budget, and level filters.
 local CHAR_OPTION_KEYS = {
@@ -80,13 +113,7 @@ local function ensureDB()
     end
 
     if globalDB.options.scanMode == nil then
-        if globalDB.options.exactBuyoutsOnly == true then
-            globalDB.options.scanMode = "EXACT"
-        elseif globalDB.options.fastScan == true then
-            globalDB.options.scanMode = "FAST"
-        else
-            globalDB.options.scanMode = "BALANCED"
-        end
+        globalDB.options.scanMode = NS.NormalizeScanMode(globalDB.options)
     end
 
     if type(ForeverAuctionUpgradesCharDB) ~= "table" then
@@ -166,7 +193,209 @@ function NS.ResetOptions()
             globalDB.options[key] = defaultVal
         end
     end
+    globalDB.options.minGain = nil
     NS.FireCallback("OPTIONS_RESET")
+end
+
+function NS.ComputeAutoLevelRange(playerLevel, lookAhead, minLevelOffset)
+    local lvl = tonumber(playerLevel) or 60
+    local offset
+    if minLevelOffset ~= nil then
+        offset = tonumber(minLevelOffset) or 10
+    else
+        offset = tonumber(NS.GetOption("minLevelOffset")) or 10
+    end
+    if offset < 0 then
+        offset = 0
+    end
+
+    local ahead
+    if lookAhead ~= nil then
+        ahead = tonumber(lookAhead) or 0
+    else
+        ahead = tonumber(NS.GetOption("lookAheadLevels")) or 0
+    end
+    if ahead < 0 then
+        ahead = 0
+    end
+
+    local minLvl = math.floor(lvl - offset)
+    local maxLvl = math.floor(lvl + ahead)
+    if minLvl < 1 then
+        minLvl = 1
+    end
+    if maxLvl > 60 then
+        maxLvl = 60
+    end
+    if maxLvl < 1 then
+        maxLvl = 1
+    end
+    if minLvl > maxLvl then
+        minLvl = maxLvl
+    end
+    return minLvl, maxLvl
+end
+
+local function pickOpt(overrides, key, fallback)
+    if type(overrides) == "table" and overrides[key] ~= nil then
+        return overrides[key]
+    end
+    local val = NS.GetOption(key)
+    if val ~= nil then
+        return val
+    end
+    return fallback
+end
+
+local function getEffectivePlayerLevel(overrides)
+    if type(overrides) == "table" and tonumber(overrides.playerLevel) then
+        return tonumber(overrides.playerLevel)
+    end
+    if NS.Char and type(NS.Char.GetPlayerProfile) == "function" then
+        local profile = NS.Char:GetPlayerProfile()
+        if profile and tonumber(profile.level) then
+            return tonumber(profile.level)
+        end
+    end
+    if type(UnitLevel) == "function" then
+        return tonumber(UnitLevel("player")) or 60
+    end
+    return 60
+end
+
+function NS.ResolveScanOptions(overrides)
+    local ov = type(overrides) == "table" and overrides or nil
+    local autoLevel = pickOpt(ov, "autoLevel", true) ~= false
+    local lookAhead = tonumber(pickOpt(ov, "lookAheadLevels", 0)) or 0
+    if lookAhead < 0 then
+        lookAhead = 0
+    end
+    local minLevelOffset = tonumber(pickOpt(ov, "minLevelOffset", 10)) or 10
+
+    local minLevel = ov and tonumber(ov.minLevel) or nil
+    local maxLevel = ov and tonumber(ov.maxLevel) or nil
+    if minLevel == nil or maxLevel == nil then
+        if autoLevel then
+            local autoMin, autoMax = NS.ComputeAutoLevelRange(getEffectivePlayerLevel(ov), lookAhead, minLevelOffset)
+            if minLevel == nil then
+                minLevel = autoMin
+            end
+            if maxLevel == nil then
+                maxLevel = autoMax
+            end
+        else
+            if minLevel == nil then
+                minLevel = tonumber(NS.GetOption("manualMinLevel")) or 1
+            end
+            if maxLevel == nil then
+                maxLevel = tonumber(NS.GetOption("manualMaxLevel")) or 60
+            end
+        end
+    end
+    if minLevel < 1 then
+        minLevel = 1
+    end
+    if maxLevel > 60 then
+        maxLevel = 60
+    end
+    if maxLevel < 1 then
+        maxLevel = 1
+    end
+    if minLevel > maxLevel then
+        minLevel = maxLevel
+    end
+
+    local maxGold = math.max(0, tonumber(pickOpt(ov, "maxGold", 0)) or 0)
+    local maxBudgetCopper
+    if ov and ov.maxBudgetCopper ~= nil then
+        maxBudgetCopper = math.max(0, math.floor((tonumber(ov.maxBudgetCopper) or 0) + 0.5))
+    else
+        maxBudgetCopper = math.floor(maxGold * 10000 + 0.5)
+    end
+
+    local scanMode
+    if ov and (ov.scanMode ~= nil or ov.exactBuyoutsOnly ~= nil or ov.fastScan ~= nil) then
+        scanMode = NS.NormalizeScanMode(ov)
+    else
+        scanMode = NS.NormalizeScanMode({
+            scanMode = NS.GetOption("scanMode"),
+            exactBuyoutsOnly = NS.GetOption("exactBuyoutsOnly"),
+            fastScan = NS.GetOption("fastScan"),
+        })
+    end
+
+    local detailLimit = ov and ov.maxDetailQueries ~= nil and ov.maxDetailQueries or pickOpt(ov, "detailLimit", 0)
+    local maxDetailQueries = math.max(0, math.floor(tonumber(detailLimit) or 0))
+
+    local usableOnly
+    if ov and ov.usableOnly ~= nil then
+        usableOnly = ov.usableOnly and true or false
+    else
+        usableOnly = autoLevel and (lookAhead == 0)
+    end
+
+    return {
+        minLevel = minLevel,
+        maxLevel = maxLevel,
+        maxBudgetCopper = maxBudgetCopper,
+        usableOnly = usableOnly,
+        minQuality = tonumber(pickOpt(ov, "minQuality", 2)) or 2,
+        includeWeapons = pickOpt(ov, "includeWeapons", true) ~= false,
+        includeArmor = pickOpt(ov, "includeArmor", true) ~= false,
+        scanMode = scanMode,
+        maxDetailQueries = maxDetailQueries,
+        specLine = tonumber(pickOpt(ov, "specLine", 1)) or 1,
+        exactBuyoutsOnly = (scanMode == "EXACT"),
+        fastScan = (scanMode == "FAST"),
+        dedupeByItem = pickOpt(ov, "dedupeByItem", true) ~= false,
+        slotFilter = pickOpt(ov, "slotFilter", "ALL"),
+        searchString = (ov and ov.searchString) or "",
+        lookAheadLevels = lookAhead,
+    }
+end
+
+function NS.ResolveEvalOptions(overrides)
+    local ov = type(overrides) == "table" and overrides or nil
+    local maxGold = math.max(0, tonumber(pickOpt(ov, "maxGold", 0)) or 0)
+    local lookAhead = tonumber(pickOpt(ov, "lookAheadLevels", 0)) or 0
+    if lookAhead < 0 then
+        lookAhead = 0
+    end
+
+    local minGain = nil
+    if ov and ov.minGain ~= nil then
+        minGain = tonumber(ov.minGain)
+    else
+        local optMinGain = NS.GetOption("minGain")
+        if optMinGain ~= nil then
+            minGain = tonumber(optMinGain)
+        end
+    end
+
+    local includeLater
+    if ov and ov.includeLater ~= nil then
+        includeLater = ov.includeLater and true or false
+    else
+        includeLater = lookAhead > 0
+    end
+
+    local maxBudgetCopper
+    if ov and ov.maxBudgetCopper ~= nil then
+        maxBudgetCopper = math.max(0, math.floor((tonumber(ov.maxBudgetCopper) or 0) + 0.5))
+    else
+        maxBudgetCopper = math.floor(maxGold * 10000 + 0.5)
+    end
+
+    return {
+        specLine = tonumber(pickOpt(ov, "specLine", 1)) or 1,
+        minGain = minGain,
+        minQuality = (ov and ov.minQuality ~= nil) and tonumber(ov.minQuality) or (tonumber(NS.GetOption("minQuality")) or 2),
+        includeLater = includeLater,
+        slotFilter = pickOpt(ov, "slotFilter", "ALL"),
+        sortMode = string.upper(tostring(pickOpt(ov, "sortMode", "PRICE"))),
+        dedupeByItem = pickOpt(ov, "dedupeByItem", true) ~= false,
+        maxBudgetCopper = maxBudgetCopper,
+    }
 end
 
 function NS.OnReady(fn)
@@ -232,32 +461,35 @@ function NS.FireCallback(event, ...)
 end
 
 local function hookFLB()
-    local flb
-    if NS.Char and type(NS.Char.GetFLB) == "function" then
-        flb = NS.Char:GetFLB()
-    else
-        local api = ForeverLevelingBiS_API
-        if type(api) == "table" and type(api.version) == "number" and api.version >= 4 then
-            flb = api
-        end
+    if not (NS.Char and type(NS.Char.GetFLB) == "function") then
+        return false
     end
 
+    local flb = NS.Char:GetFLB()
     if not flb then
         return false
     end
 
     if not flbChangedHooked and type(flb.OnChanged) == "function" then
-        flbChangedHooked = true
-        flb.OnChanged(function(...)
+        local ok, err = pcall(flb.OnChanged, function(...)
             NS.FireCallback("FLB_CHANGED", ...)
         end)
+        if ok then
+            flbChangedHooked = true
+        else
+            NS.Print("Failed to register FLB.OnChanged: " .. tostring(err))
+        end
     end
 
     if not flbWishListHooked and type(flb.OnWishListChanged) == "function" then
-        flbWishListHooked = true
-        flb.OnWishListChanged(function(...)
+        local ok, err = pcall(flb.OnWishListChanged, function(...)
             NS.FireCallback("WISHLIST_CHANGED", ...)
         end)
+        if ok then
+            flbWishListHooked = true
+        else
+            NS.Print("Failed to register FLB.OnWishListChanged: " .. tostring(err))
+        end
     end
 
     return true

@@ -121,24 +121,6 @@ local function CopyOpts(opts)
     return copy
 end
 
-local function ResolveScanMode(opts)
-    if type(opts) == "table" then
-        if type(opts.scanMode) == "string" and opts.scanMode ~= "" then
-            local normalized = string.upper(opts.scanMode)
-            if normalized == "FAST" or normalized == "EXACT" or normalized == "BALANCED" then
-                return normalized
-            end
-        end
-        if opts.exactBuyoutsOnly == true then
-            return "EXACT"
-        end
-        if opts.fastScan == true then
-            return "FAST"
-        end
-    end
-    return "BALANCED"
-end
-
 local function Now()
     if type(time) == "function" then
         return tonumber(time()) or 0
@@ -395,15 +377,27 @@ local function BuildBrowseQuery(opts)
     local minLevel = tonumber(opts.minLevel)
     local maxLevel = tonumber(opts.maxLevel)
 
-    if minLevel == nil and profile and profile.level then
-        minLevel = math.max(1, profile.level - 10)
+    if minLevel == nil or maxLevel == nil then
+        local playerLevel = (profile and profile.level) or 60
+        local autoMin, autoMax = NS.ComputeAutoLevelRange(playerLevel, lookAhead, opts.minLevelOffset)
+        if minLevel == nil then
+            minLevel = autoMin
+        end
+        if maxLevel == nil then
+            maxLevel = autoMax
+        end
     end
 
-    if maxLevel == nil and profile and profile.level then
-        maxLevel = profile.level + lookAhead
+    if minLevel < 1 then
+        minLevel = 1
     end
-
-    if minLevel and maxLevel and maxLevel > 0 and minLevel > maxLevel then
+    if maxLevel > 60 then
+        maxLevel = 60
+    end
+    if maxLevel < 1 then
+        maxLevel = 1
+    end
+    if minLevel > maxLevel then
         minLevel = maxLevel
     end
 
@@ -419,7 +413,7 @@ local function BuildBrowseQuery(opts)
     local itemClassFilters = {}
     if NS.Char and NS.Char.GetBrowseClassFilters then
         local classFile = profile and profile.classFile
-        local filters = NS.Char:GetBrowseClassFilters(classFile, includeWeapons, includeArmor, opts.slotFilter)
+        local filters = NS.Char:GetBrowseClassFilters(classFile, includeWeapons, includeArmor, opts.slotFilter, maxLevel)
         if type(filters) == "table" then
             itemClassFilters = filters
         end
@@ -1081,7 +1075,7 @@ function Scanner:StartBrowseScan(opts, onProgress, onComplete, onPartial)
     end
 
     local scanOpts = CopyOpts(opts)
-    local scanMode = ResolveScanMode(scanOpts)
+    local scanMode = NS.NormalizeScanMode(scanOpts)
     local query = BuildBrowseQuery(scanOpts)
 
     lastScanStats = NewScanStats(scanMode)

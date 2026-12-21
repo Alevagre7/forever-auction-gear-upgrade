@@ -172,29 +172,11 @@ local function GetClassHex(classFile)
 end
 
 local function FormatCopper(copper)
-    if NS.Eval and NS.Eval.FormatCopper then
-        return NS.Eval:FormatCopper(copper)
-    end
-    local val = math.floor(tonumber(copper) or 0)
-    local gold = math.floor(val / 10000)
-    local silver = math.floor((val % 10000) / 100)
-    local cop = val % 100
-    if gold > 0 then
-        return string.format("%dg %ds", gold, silver)
-    elseif silver > 0 then
-        return string.format("%ds %dc", silver, cop)
-    end
-    return string.format("%dc", cop)
+    return NS.Eval:FormatCopper(copper)
 end
 
 local function FormatCostPerGain(cpg)
-    if NS.Eval and NS.Eval.FormatCostPerGain then
-        return NS.Eval:FormatCostPerGain(cpg)
-    end
-    if not cpg or cpg <= 0 then
-        return "-"
-    end
-    return FormatCopper(cpg)
+    return NS.Eval:FormatCostPerGain(cpg)
 end
 
 local function ItemKeysMatch(a, b)
@@ -207,21 +189,6 @@ local function ItemKeysMatch(a, b)
     return a.itemID == b.itemID
         and (a.itemSuffix or 0) == (b.itemSuffix or 0)
         and (a.itemLevel or 0) == (b.itemLevel or 0)
-end
-
-local function ComputeAutoLevelRange(playerLevel)
-    local lvl = tonumber(playerLevel) or 60
-    local offset = tonumber(GetOption("minLevelOffset")) or 10
-    local lookAhead = tonumber(GetOption("lookAheadLevels")) or 0
-    local minLvl = math.max(1, lvl - offset)
-    local maxLvl = lvl + lookAhead
-    if lvl <= 60 and maxLvl > 60 then
-        maxLvl = 60
-    end
-    if maxLvl < minLvl then
-        maxLvl = minLvl
-    end
-    return minLvl, maxLvl
 end
 
 local function IsAuctionHouseOpen()
@@ -564,20 +531,11 @@ function UI:UpdateLookAheadButton()
 end
 
 function UI:GetNormalizedScanMode()
-    local raw = GetOption("scanMode")
-    if type(raw) == "string" and raw ~= "" then
-        local upper = string.upper(raw)
-        if upper == "FAST" or upper == "EXACT" or upper == "BALANCED" then
-            return upper
-        end
-    end
-    if GetOption("exactBuyoutsOnly") == true then
-        return "EXACT"
-    end
-    if GetOption("fastScan") == true then
-        return "FAST"
-    end
-    return "BALANCED"
+    return NS.NormalizeScanMode({
+        scanMode = GetOption("scanMode"),
+        exactBuyoutsOnly = GetOption("exactBuyoutsOnly"),
+        fastScan = GetOption("fastScan"),
+    })
 end
 
 function UI:UpdateScanModeButton()
@@ -642,7 +600,7 @@ function UI:UpdateLevelInputs(profile)
     local minLvl, maxLvl
     if autoLevel then
         local playerLevel = (profile and profile.level) or (UnitLevel and UnitLevel("player")) or 60
-        minLvl, maxLvl = ComputeAutoLevelRange(playerLevel)
+        minLvl, maxLvl = NS.ComputeAutoLevelRange(playerLevel)
     else
         minLvl = tonumber(GetOption("manualMinLevel")) or 1
         maxLvl = tonumber(GetOption("manualMaxLevel")) or 60
@@ -694,7 +652,13 @@ function UI:SyncControlsFromOptions()
         SafeCall(self.maxGoldEdit, "SetText", tostring(tonumber(GetOption("maxGold")) or 0))
     end
     if self.minGainEdit then
-        SafeCall(self.minGainEdit, "SetText", tostring(tonumber(GetOption("minGain")) or 0.05))
+        local optMinGain = GetOption("minGain")
+        local displayGain = optMinGain
+        if displayGain == nil then
+            local flb = select(1, self:GetFLBAndProfile())
+            displayGain = (flb and type(flb.UPGRADE_GAIN) == "number" and flb.UPGRADE_GAIN) or 0.05
+        end
+        SafeCall(self.minGainEdit, "SetText", tostring(displayGain))
     end
     if self.dedupeCheck then
         SafeCall(self.dedupeCheck, "SetChecked", GetOption("dedupeByItem") ~= false)
@@ -1093,13 +1057,7 @@ function UI:CycleSlotFilter(step)
 end
 
 function UI:SelectScanMode(mode)
-    local normalized = "BALANCED"
-    if type(mode) == "string" then
-        local upper = string.upper(mode)
-        if upper == "FAST" or upper == "EXACT" or upper == "BALANCED" then
-            normalized = upper
-        end
-    end
+    local normalized = NS.NormalizeScanMode(mode)
     SetOption("scanMode", normalized)
     SetOption("fastScan", normalized == "FAST")
     SetOption("exactBuyoutsOnly", normalized == "EXACT")
@@ -1147,53 +1105,13 @@ end
 
 function UI:BuildScanOptions()
     local _, _, profile = self:GetFLBAndProfile()
-    local autoLevel = GetOption("autoLevel") ~= false
-    local lookAhead = tonumber(GetOption("lookAheadLevels")) or 0
-    local minLevel, maxLevel
-    if autoLevel then
-        local playerLevel = (profile and profile.level) or (UnitLevel and UnitLevel("player")) or 60
-        minLevel, maxLevel = ComputeAutoLevelRange(playerLevel)
-    else
-        minLevel = math.max(1, tonumber(GetOption("manualMinLevel")) or 1)
-        maxLevel = math.max(minLevel, tonumber(GetOption("manualMaxLevel")) or 60)
-    end
-
-    local maxGold = math.max(0, tonumber(GetOption("maxGold")) or 0)
-    local scanMode = self:GetNormalizedScanMode()
-    local maxDetailQueries = math.max(0, math.floor(tonumber(GetOption("detailLimit")) or 0))
-    return {
-        minLevel = minLevel,
-        maxLevel = maxLevel,
-        maxBudgetCopper = math.floor(maxGold * 10000),
-        usableOnly = autoLevel and (lookAhead == 0),
-        minQuality = tonumber(GetOption("minQuality")) or 2,
-        includeWeapons = GetOption("includeWeapons") ~= false,
-        includeArmor = GetOption("includeArmor") ~= false,
-        scanMode = scanMode,
-        maxDetailQueries = maxDetailQueries,
-        specLine = tonumber(GetOption("specLine")) or 1,
-        exactBuyoutsOnly = (scanMode == "EXACT"),
-        fastScan = (scanMode == "FAST"),
-        dedupeByItem = GetOption("dedupeByItem") ~= false,
-        slotFilter = GetOption("slotFilter") or "ALL",
-        searchString = "",
-        lookAheadLevels = lookAhead,
-    }
+    return NS.ResolveScanOptions({
+        playerLevel = (profile and profile.level) or (UnitLevel and UnitLevel("player")) or 60,
+    })
 end
 
 function UI:BuildEvalOptions()
-    local maxGold = math.max(0, tonumber(GetOption("maxGold")) or 0)
-    local lookAhead = tonumber(GetOption("lookAheadLevels")) or 0
-    return {
-        specLine = tonumber(GetOption("specLine")) or 1,
-        minGain = tonumber(GetOption("minGain")) or 0.05,
-        minQuality = tonumber(GetOption("minQuality")) or 2,
-        includeLater = lookAhead > 0,
-        slotFilter = GetOption("slotFilter") or "ALL",
-        sortMode = GetOption("sortMode") or "PRICE",
-        dedupeByItem = GetOption("dedupeByItem") ~= false,
-        maxBudgetCopper = math.floor(maxGold * 10000),
-    }
+    return NS.ResolveEvalOptions()
 end
 
 function UI:FormatLiveScanStatus()
@@ -1961,7 +1879,7 @@ function UI:BuildFrame()
         if not val or val < 0 then
             val = 0
         end
-        val = math.floor(val)
+        val = math.floor(val * 10000 + 0.5) / 10000
         SetOption("maxGold", val)
         SafeCall(editBox, "SetText", tostring(val))
         UI:RefreshResults()
@@ -1977,12 +1895,18 @@ function UI:BuildFrame()
     self.minGainEdit = CreateNumericEditBox(controls, 48, 20, 6)
     SafeCall(self.minGainEdit, "SetPoint", "LEFT", minGainLbl, "RIGHT", 4, 0)
     local function commitMinGain(editBox)
-        local val = tonumber(SafeCall(editBox, "GetText"))
-        if not val or val < 0 then
-            val = 0.05
+        local raw = tostring(SafeCall(editBox, "GetText") or "")
+        local trimmed = raw:match("^%s*(.-)%s*$")
+        local val = (trimmed ~= "") and tonumber(trimmed) or nil
+        if val == nil or val < 0 then
+            SetOption("minGain", nil)
+            local flb = select(1, UI:GetFLBAndProfile())
+            local fallback = (flb and type(flb.UPGRADE_GAIN) == "number" and flb.UPGRADE_GAIN) or 0.05
+            SafeCall(editBox, "SetText", tostring(fallback))
+        else
+            SetOption("minGain", val)
+            SafeCall(editBox, "SetText", tostring(val))
         end
-        SetOption("minGain", val)
-        SafeCall(editBox, "SetText", tostring(val))
         UI:RefreshResults()
     end
     SafeCall(self.minGainEdit, "SetScript", "OnEnterPressed", function(self)
@@ -2013,6 +1937,21 @@ function UI:BuildFrame()
         local val = math.floor(tonumber(SafeCall(editBox, "GetText")) or 1)
         if val < 1 then
             val = 1
+        elseif val > 60 then
+            val = 60
+        end
+        local currentMax = math.floor(tonumber(GetOption("manualMaxLevel")) or 60)
+        if currentMax < 1 then
+            currentMax = 1
+        elseif currentMax > 60 then
+            currentMax = 60
+        end
+        if val > currentMax then
+            currentMax = val
+            SetOption("manualMaxLevel", currentMax)
+            if UI.maxLevelEdit then
+                SafeCall(UI.maxLevelEdit, "SetText", tostring(currentMax))
+            end
         end
         SetOption("manualMinLevel", val)
         SafeCall(editBox, "SetText", tostring(val))
@@ -2031,6 +1970,21 @@ function UI:BuildFrame()
         local val = math.floor(tonumber(SafeCall(editBox, "GetText")) or 60)
         if val < 1 then
             val = 1
+        elseif val > 60 then
+            val = 60
+        end
+        local currentMin = math.floor(tonumber(GetOption("manualMinLevel")) or 1)
+        if currentMin < 1 then
+            currentMin = 1
+        elseif currentMin > 60 then
+            currentMin = 60
+        end
+        if val < currentMin then
+            currentMin = val
+            SetOption("manualMinLevel", currentMin)
+            if UI.minLevelEdit then
+                SafeCall(UI.minLevelEdit, "SetText", tostring(currentMin))
+            end
         end
         SetOption("manualMaxLevel", val)
         SafeCall(editBox, "SetText", tostring(val))

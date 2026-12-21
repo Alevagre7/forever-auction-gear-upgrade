@@ -184,13 +184,12 @@ function Eval:EvaluateListings(rawListings, opts)
         minGain = opts.minGain
     else
         local optMinGain = NS.GetOption and NS.GetOption("minGain")
-        local defaultMinGain = NS.DEFAULTS and NS.DEFAULTS.minGain or 0.05
-        if optMinGain ~= nil and optMinGain ~= defaultMinGain then
+        if optMinGain ~= nil then
             minGain = optMinGain
         elseif type(flb.UPGRADE_GAIN) == "number" then
             minGain = flb.UPGRADE_GAIN
         else
-            minGain = optMinGain or 0.05
+            minGain = 0.05
         end
     end
 
