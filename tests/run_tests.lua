@@ -3904,6 +3904,52 @@ test("O6: Can Afford and Max Gold are mutually exclusive (wallet overrides Max G
     GetMoney = origMoney
 end)
 
+test("O7: Unsorted/alphabetical browse stream skips over-budget items without halting Stage 1 pagination", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Simulate WoW: Forever returning browse pages alphabetically (non-monotonic prices),
+    -- where an early item (15g) exceeds wallet (10g27s75c) before Keeper's Woolies (2g4s) on page 2.
+    Mock.browseResults = {
+        { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, minPrice = 48000, totalQuantity = 1 },
+        { itemKey = { itemID = 1002, itemLevel = 44, itemSuffix = 0 }, minPrice = 84400, totalQuantity = 1 },
+        { itemKey = { itemID = 1003, itemLevel = 45, itemSuffix = 0 }, minPrice = 11500, totalQuantity = 1 }, -- drop proves non-monotonic
+        { itemKey = { itemID = 1004, itemLevel = 46, itemSuffix = 0 }, minPrice = 150000, totalQuantity = 1 }, -- exceeds 10g27s75c wallet
+    }
+    Mock.hasFullBrowse = false
+
+    local origReqMore = C_AuctionHouse.RequestMoreBrowseResults
+    C_AuctionHouse.RequestMoreBrowseResults = function()
+        Mock.moreBrowseRequests = Mock.moreBrowseRequests + 1
+        table.insert(Mock.browseResults, { itemKey = { itemID = 14668, itemLevel = 47, itemSuffix = 0 }, minPrice = 20400, totalQuantity = 1 }) -- Keeper's Woolies
+        Mock.hasFullBrowse = true
+        fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+    end
+
+    local listings, aborted
+    NS.Scanner:StartBrowseScan({ maxBudgetCopper = 102775, canAffordOnly = true, walletCopper = 102775 }, nil, function(l, a)
+        listings = l
+        aborted = a
+    end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+
+    C_AuctionHouse.RequestMoreBrowseResults = origReqMore
+
+    assertFalse(aborted)
+    assertEq(Mock.moreBrowseRequests, 1, "Unsorted browse stream MUST continue paginating past early over-budget items")
+    local st = NS.Scanner:GetLastScanStats()
+    assertFalse(st.browsePriceSorted, "Non-monotonic stream must record browsePriceSorted=false")
+
+    local foundWoolies = false
+    local foundOverBudget = false
+    for i = 1, #listings do
+        if listings[i].itemID == 14668 then foundWoolies = true end
+        if listings[i].itemID == 1004 then foundOverBudget = true end
+    end
+    assertTrue(foundWoolies, "Keeper's Woolies (2g4s) on page 2 MUST be captured")
+    assertFalse(foundOverBudget, "Over-budget 15g item MUST still be filtered out")
+end)
+
 -- ============================================================================
 -- Summary
 -- ============================================================================

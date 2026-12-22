@@ -20,6 +20,7 @@ local function NewScanStats(scanMode)
         scanMode = scanMode or "BALANCED",
         browseTotalSeen = 0,
         browseTruncated = false,
+        browsePriceSorted = true,
         prunedBySlot = 0,
         prunedByKeyInfo = 0,
         prunedByFLB = 0,
@@ -104,6 +105,9 @@ local state = {
     browseTotalSeen = 0,
     browsePages = 0,
     budgetCutoffReached = false,
+    browsePriceMonotonic = true,
+    browseLastPrice = nil,
+    browseSeenOverBudget = false,
     warnedCandidateCap = false,
     prefetchedIDs = {},
 
@@ -149,6 +153,9 @@ local function ResetState()
     state.browseTotalSeen = 0
     state.browsePages = 0
     state.budgetCutoffReached = false
+    state.browsePriceMonotonic = true
+    state.browseLastPrice = nil
+    state.browseSeenOverBudget = false
     state.warnedCandidateCap = false
     state.prefetchedIDs = {}
 
@@ -346,6 +353,8 @@ local function BuildBrowseSorts()
     local sortOrder = Enum and Enum.AuctionHouseSortOrder
     if sortOrder and sortOrder.Price ~= nil then
         table.insert(sorts, { sortOrder = sortOrder.Price, reverseSort = false })
+    elseif sortOrder and sortOrder.Buyout ~= nil then
+        table.insert(sorts, { sortOrder = sortOrder.Buyout, reverseSort = false })
     end
     return sorts
 end
@@ -933,10 +942,19 @@ local function ProcessBrowseBatch(batch)
 
         if type(res) == "table" and type(res.itemKey) == "table" and res.itemKey.itemID then
             local price = tonumber(res.minPrice) or 0
+            if price > 0 then
+                if state.browseLastPrice ~= nil and price < state.browseLastPrice then
+                    state.browsePriceMonotonic = false
+                end
+                state.browseLastPrice = price
+            end
             if effectiveBudgetCopper > 0 and price > effectiveBudgetCopper then
-                -- SendBrowseQuery sorts by Price ASC; stop paginating once over budget/wallet
-                state.budgetCutoffReached = true
+                -- Skip over-budget items; only halt pagination below if stream is verified monotonic Price ASC
+                state.browseSeenOverBudget = true
             elseif price > 0 then
+                if state.browseSeenOverBudget then
+                    state.browsePriceMonotonic = false
+                end
                 local skip = false
                 local itemID = res.itemKey.itemID
 
@@ -1052,6 +1070,15 @@ local function ProcessBrowseBatch(batch)
                 end
             end
         end
+    end
+
+    lastScanStats.browsePriceSorted = state.browsePriceMonotonic
+    if effectiveBudgetCopper > 0 and state.browsePriceMonotonic and state.browseSeenOverBudget
+        and (state.browseLastPrice or 0) > effectiveBudgetCopper
+    then
+        state.budgetCutoffReached = true
+    else
+        state.budgetCutoffReached = false
     end
 end
 
