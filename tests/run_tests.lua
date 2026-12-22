@@ -3368,7 +3368,7 @@ test("N3: Narrow-screen docking avoids AH overlap and reopen button supports dra
     AuctionHouseFrame.GetLeft = origGetLeft
 end)
 
-test("N4: Row click modifiers (Shift chat link, Ctrl dress-up, Right-click ignore, Shift+Right snooze)", function()
+test("N4: Row click modifiers (Shift chat link, Ctrl dress-up; Right-click is a no-op)", function()
     resetEnvironment()
     local NS = loadAddon()
 
@@ -3406,23 +3406,15 @@ test("N4: Row click modifiers (Shift chat link, Ctrl dress-up, Right-click ignor
     NS.UI:HandleRowClick(row1, "LeftButton")
     assertTrue(dressed ~= nil)
 
-    -- Plain right-click permanently ignores row1
+    -- Plain right-click and Shift+right-click must NOT ignore or snooze rows
     shiftFlag = false; ctrlFlag = false
     NS.UI:HandleRowClick(row1, "RightButton")
-    assertEq(#NS.UI.results, 1, "Ignored item must disappear immediately")
-    local cnt = NS.GetIgnoredCount()
-    assertEq(cnt.permanent, 1)
-
-    -- Shift+right-click session-snoozes row2
     shiftFlag = true
     NS.UI:HandleRowClick(row2, "RightButton")
-    assertEq(#NS.UI.results, 0, "Snoozed item must disappear immediately")
-    cnt = NS.GetIgnoredCount()
-    assertEq(cnt.session, 1)
-
-    -- /fau clearignore restores both
-    SlashCmdList["FOREVERAUCTIONUPGRADES"]("clearignore")
-    assertEq(#NS.UI.results, 2)
+    assertEq(#NS.UI.results, 2, "Right-click must not remove or ignore rows")
+    local cnt = NS.GetIgnoredCount()
+    assertEq(cnt.permanent, 0)
+    assertEq(cnt.session, 0)
 
     IsShiftKeyDown = origShift
     IsControlKeyDown = origCtrl

@@ -1547,7 +1547,7 @@ function UI:ShowRowTooltip(rowFrame)
     if row.isEstimate then
         SafeCall(GameTooltip, "AddLine", "Click row to fetch exact buyout & auction ID.", 0.7, 0.85, 1.0)
     end
-    SafeCall(GameTooltip, "AddLine", "Shift-click: Link | Ctrl-click: DressUp | Right-click: Ignore", 0.55, 0.55, 0.60)
+    SafeCall(GameTooltip, "AddLine", "Shift-click: Link | Ctrl-click: DressUp", 0.55, 0.55, 0.60)
     SafeCall(GameTooltip, "Show")
 end
 
@@ -1598,13 +1598,6 @@ function UI:HandleRowClick(row, button)
     local ctrlDown = (type(IsControlKeyDown) == "function" and IsControlKeyDown()) and true or false
 
     if button == "RightButton" then
-        if type(NS.IgnoreItem) == "function" then
-            local key = row.itemKey or row.itemLink or row.itemID
-            NS.IgnoreItem(key, shiftDown)
-            local modeLabel = shiftDown and "Snoozed for session" or "Ignored"
-            self:RefreshResults()
-            self:SetStatus(string.format("%s: %s (type /fau clearignore to undo)", modeLabel, tostring(row.name or "item")))
-        end
         return
     end
 
@@ -1682,7 +1675,7 @@ function UI:AcquireRow(index)
     rowFrame = CreateFrame("Button", nil, self.scrollChild)
     SafeCall(rowFrame, "SetSize", ROW_WIDTH, ROW_HEIGHT)
     SafeCall(rowFrame, "SetPoint", "TOPLEFT", self.scrollChild, "TOPLEFT", 0, -((index - 1) * ROW_HEIGHT))
-    SafeCall(rowFrame, "RegisterForClicks", "LeftButtonUp", "RightButtonUp")
+    SafeCall(rowFrame, "RegisterForClicks", "LeftButtonUp")
 
     if type(rowFrame.CreateTexture) == "function" then
         local bg = rowFrame:CreateTexture(nil, "BACKGROUND")
