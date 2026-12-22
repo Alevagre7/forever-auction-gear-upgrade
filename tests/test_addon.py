@@ -3,13 +3,16 @@
 Verification runner for ForeverAuctionUpgrades (WoW: Forever, Interface 16001).
 
 Checks performed:
-  1. TOC integrity (folder match, Interface: 16001, exact 5 Lua files in load order,
-     OptionalDeps: ForeverLevelingBiS, SavedVariables).
-  2. Strict Lua 5.1 syntax parsing & stray global variable leak audit across all 5 Lua files.
-  3. Packaging & scripts validation (.pkgmeta, .github/workflows/release.yml, bash -n scripts/install-local.sh).
-  4. Cross-module contract static check (PlaceBid only inside OnAccept, never passing carried to GetGain).
-  5. Full behavioral test suite (tests/run_tests.lua) executed via native lua/lua5.1/luajit if present,
-     or via tests/lua51_engine.py (strict Python Lua 5.1 VM).
+  1. TOC integrity (folder match, Interface: 16001, 4 vendored libs + 10 addon Lua files in
+     exact load order, OptionalDeps: ForeverLevelingBiS, SavedVariables, version parity).
+  2. Strict Lua 5.1 syntax parsing & stray global variable leak audit across all 10 addon
+     Lua files and 4 vendored libs.
+  3. AST-based safety invariants (PlaceBid strictly inside PurchaseFlow.lua popup OnAccept,
+     zero carried= key assignments, zero automatic ReplicateItems() calls).
+  4. Packaging & scripts validation (.pkgmeta dry-run ignore coverage, ci.yml, release.yml,
+     bash -n scripts/install-local.sh, pwsh syntax check for scripts/install-local.ps1 if available).
+  5. Full behavioral test suite (tests/run_tests.lua) executed via native lua5.1/luajit/lua
+     if present, or forced onto tests/lua51_engine.py when FAU_FORCE_PYTHON_VM=1.
 """
 
 from __future__ import annotations
@@ -36,9 +39,13 @@ EXPECTED_LIBS = [
 
 EXPECTED_LUA_FILES = [
     "Core.lua",
+    "SuffixCache.lua",
+    "ItemIntel.lua",
     "Character.lua",
     "Evaluator.lua",
+    "PurchaseFlow.lua",
     "Scanner.lua",
+    "Session.lua",
     "Minimap.lua",
     "UI.lua",
 ]
@@ -121,7 +128,28 @@ def check_toc() -> None:
     if sorted(EXPECTED_LUA_FILES) != actual_lua:
         raise CheckFailure(f"Unlisted or missing .lua files in {ADDON_DIR}: actual={actual_lua}")
 
-    print("[PASS] TOC check: Interface 16001, v0.1.1, CurseForge ID, OptionalDeps, SavedVariables, IconTexture, AddonCompartmentFunc, 4 Libs + 6 addon files in exact load order")
+    version = directives.get("Version", "")
+    if not version:
+        raise CheckFailure("Missing '## Version:' directive in TOC")
+
+    core_src = (ADDON_DIR / "Core.lua").read_text(encoding="utf-8")
+    core_match = re.search(r'DEFAULT_VERSION\s*=\s*"([^"]+)"', core_src)
+    if not core_match:
+        raise CheckFailure("Missing DEFAULT_VERSION literal in Core.lua")
+    core_version = core_match.group(1)
+
+    changelog_src = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    cl_match = re.search(r"^##\s+\[v?([^\]]+)\]", changelog_src, flags=re.MULTILINE)
+    if not cl_match:
+        raise CheckFailure("Missing top version heading '## [vX.Y.Z]' in CHANGELOG.md")
+    cl_version = cl_match.group(1)
+
+    if not (version == core_version == cl_version):
+        raise CheckFailure(
+            f"Version mismatch: TOC={version!r}, Core.lua={core_version!r}, CHANGELOG.md={cl_version!r}"
+        )
+
+    print(f"[PASS] TOC check: Interface 16001, v{version} (parity: TOC/Core/CHANGELOG), CurseForge ID, OptionalDeps, SavedVariables, IconTexture, AddonCompartmentFunc, {len(EXPECTED_LIBS)} Libs + {len(EXPECTED_LUA_FILES)} addon files in exact load order")
 
 
 def check_vendored_libs() -> None:
@@ -172,31 +200,165 @@ def check_lua_syntax_and_globals() -> None:
         print(f"[PASS] Lua 5.1 parse & zero-stray-globals: ForeverAuctionUpgrades/{fname}")
 
 
+def _is_string_node(node: object, value: str) -> bool:
+    return isinstance(node, dict) and node.get("type") == "String" and node.get("value") == value
+
+
+def _is_popup_dialog_assign(targets: List[dict]) -> bool:
+    for tgt in targets:
+        if tgt.get("type") == "Index":
+            tbl = tgt.get("table")
+            if isinstance(tbl, dict) and tbl.get("type") == "Var" and tbl.get("name") in ("dialogs", "StaticPopupDialogs"):
+                return True
+    return False
+
+
 def check_safety_invariants() -> None:
-    # 1. PlaceBid only appears in UI.lua and only inside OnAccept
+    """AST-based safety checks across every addon Lua file."""
+    place_bid_hits: List[Tuple[str, int, bool]] = []
+    carried_hits: List[Tuple[str, int]] = []
+    replicate_calls: List[Tuple[str, int]] = []
+
+    def walk_expr(fname: str, node: object, in_popup_on_accept: bool) -> None:
+        if not isinstance(node, dict):
+            return
+        t = node.get("type")
+        ln = int(node.get("line", 0))
+        if t == "Var":
+            if node.get("name") == "PlaceBid":
+                place_bid_hits.append((fname, ln, in_popup_on_accept))
+        elif t == "String":
+            if node.get("value") == "PlaceBid":
+                place_bid_hits.append((fname, ln, in_popup_on_accept))
+        elif t == "Field":
+            if node.get("field") == "PlaceBid":
+                place_bid_hits.append((fname, ln, in_popup_on_accept))
+            walk_expr(fname, node.get("table"), in_popup_on_accept)
+        elif t == "Index":
+            walk_expr(fname, node.get("table"), in_popup_on_accept)
+            walk_expr(fname, node.get("index"), in_popup_on_accept)
+        elif t == "Call":
+            fn = node.get("func")
+            if isinstance(fn, dict):
+                if fn.get("type") == "Var" and fn.get("name") == "ReplicateItems":
+                    replicate_calls.append((fname, ln))
+                elif fn.get("type") == "Field" and fn.get("field") == "ReplicateItems":
+                    replicate_calls.append((fname, ln))
+            walk_expr(fname, fn, in_popup_on_accept)
+            for arg in node.get("args", []):
+                walk_expr(fname, arg, in_popup_on_accept)
+        elif t == "MethodCall":
+            if node.get("method") == "PlaceBid":
+                place_bid_hits.append((fname, ln, in_popup_on_accept))
+            if node.get("method") == "ReplicateItems":
+                replicate_calls.append((fname, ln))
+            walk_expr(fname, node.get("obj"), in_popup_on_accept)
+            for arg in node.get("args", []):
+                walk_expr(fname, arg, in_popup_on_accept)
+        elif t == "Table":
+            for k, v in node.get("entries", []):
+                if _is_string_node(k, "carried"):
+                    carried_hits.append((fname, ln))
+                walk_expr(fname, k, in_popup_on_accept)
+                walk_expr(fname, v, in_popup_on_accept)
+        elif t == "FuncExpr":
+            walk_block(fname, node.get("body", []), in_popup_on_accept)
+        elif t == "Paren":
+            walk_expr(fname, node.get("expr"), in_popup_on_accept)
+        elif t == "UnOp":
+            walk_expr(fname, node.get("operand"), in_popup_on_accept)
+        elif t == "BinOp":
+            walk_expr(fname, node.get("left"), in_popup_on_accept)
+            walk_expr(fname, node.get("right"), in_popup_on_accept)
+
+    def walk_block(fname: str, stmts: List[dict], in_popup_on_accept: bool) -> None:
+        for st in stmts:
+            if not isinstance(st, dict):
+                continue
+            t = st.get("type")
+            ln = int(st.get("line", 0))
+            if t == "LocalAssign":
+                for v in st.get("values", []):
+                    walk_expr(fname, v, in_popup_on_accept)
+            elif t == "LocalFunc":
+                walk_expr(fname, st.get("func"), in_popup_on_accept)
+            elif t == "Assign":
+                targets = st.get("targets", [])
+                values = st.get("values", [])
+                is_popup_def = (fname == "PurchaseFlow.lua") and _is_popup_dialog_assign(targets)
+                for v in values:
+                    if is_popup_def and isinstance(v, dict) and v.get("type") == "Table":
+                        for k, entry_val in v.get("entries", []):
+                            if _is_string_node(k, "carried"):
+                                carried_hits.append((fname, ln))
+                            walk_expr(fname, k, in_popup_on_accept)
+                            entry_in_on_accept = _is_string_node(k, "OnAccept") and isinstance(entry_val, dict) and entry_val.get("type") == "FuncExpr"
+                            walk_expr(fname, entry_val, True if entry_in_on_accept else in_popup_on_accept)
+                    else:
+                        walk_expr(fname, v, in_popup_on_accept)
+                for tgt in targets:
+                    if tgt.get("type") == "Field" and tgt.get("field") == "carried":
+                        carried_hits.append((fname, ln))
+                    elif tgt.get("type") == "Index" and _is_string_node(tgt.get("index"), "carried"):
+                        carried_hits.append((fname, ln))
+                    walk_expr(fname, tgt, in_popup_on_accept)
+            elif t == "FuncDecl":
+                if st.get("base") == "PlaceBid" or st.get("method") == "PlaceBid" or "PlaceBid" in st.get("fields", []):
+                    place_bid_hits.append((fname, ln, in_popup_on_accept))
+                walk_expr(fname, st.get("func"), in_popup_on_accept)
+            elif t == "CallStmt":
+                walk_expr(fname, st.get("call"), in_popup_on_accept)
+            elif t == "Return":
+                for v in st.get("values", []):
+                    walk_expr(fname, v, in_popup_on_accept)
+            elif t == "Do":
+                walk_block(fname, st.get("body", []), in_popup_on_accept)
+            elif t == "While":
+                walk_expr(fname, st.get("cond"), in_popup_on_accept)
+                walk_block(fname, st.get("body", []), in_popup_on_accept)
+            elif t == "Repeat":
+                walk_block(fname, st.get("body", []), in_popup_on_accept)
+                walk_expr(fname, st.get("cond"), in_popup_on_accept)
+            elif t == "If":
+                for cond, body in st.get("branches", []):
+                    walk_expr(fname, cond, in_popup_on_accept)
+                    walk_block(fname, body, in_popup_on_accept)
+                if st.get("else_body") is not None:
+                    walk_block(fname, st.get("else_body", []), in_popup_on_accept)
+            elif t == "ForNum":
+                for key in ("start", "stop", "step"):
+                    if st.get(key) is not None:
+                        walk_expr(fname, st.get(key), in_popup_on_accept)
+                walk_block(fname, st.get("body", []), in_popup_on_accept)
+            elif t == "ForIn":
+                for it in st.get("iters", []):
+                    walk_expr(fname, it, in_popup_on_accept)
+                walk_block(fname, st.get("body", []), in_popup_on_accept)
+
     for fname in EXPECTED_LUA_FILES:
         src = (ADDON_DIR / fname).read_text(encoding="utf-8")
-        matches = [m.start() for m in re.finditer(r"\bPlaceBid\b", src)]
-        if fname != "UI.lua" and matches:
-            raise CheckFailure(f"Unexpected PlaceBid reference in {fname}")
-        if fname == "UI.lua":
-            if len(matches) != 2:
-                # type check + actual call inside RegisterBuyPopup OnAccept
-                raise CheckFailure(f"Expected exactly 2 PlaceBid tokens (guard + call) in UI.lua, found {len(matches)}")
-            popup_idx = src.find("OnAccept = function")
-            popup_end = src.find("end,\n    }", popup_idx)
-            for pos in matches:
-                if not (popup_idx < pos < popup_end):
-                    raise CheckFailure("PlaceBid found outside StaticPopupDialogs OnAccept handler in UI.lua!")
+        ast = parse_lua51(src, str(ADDON_DIR / fname))
+        walk_block(fname, ast.get("body", []), False)
 
-    # 2. Never pass carried to FLB.GetGain (in Evaluator.lua or Scanner.lua)
-    for fname in ("Evaluator.lua", "Scanner.lua"):
-        src = (ADDON_DIR / fname).read_text(encoding="utf-8")
-        code_only = re.sub(r"--[^\n]*", "", src)
-        if re.search(r"\bcarried\s*=", code_only):
-            raise CheckFailure(f"{fname} must never pass 'carried =' to FLB.GetGain!")
+    # 1. PlaceBid may ONLY appear inside PurchaseFlow.lua popup OnAccept (exactly 2 AST refs: guard + call)
+    bad_place_bid = [(f, ln, ok) for f, ln, ok in place_bid_hits if f != "PurchaseFlow.lua" or not ok]
+    if bad_place_bid:
+        detail = ", ".join(f"{f}:{ln}" for f, ln, _ in bad_place_bid)
+        raise CheckFailure(f"AST safety violation: PlaceBid outside PurchaseFlow.lua OnAccept at {detail}")
+    if len(place_bid_hits) != 2:
+        raise CheckFailure(f"AST safety violation: expected exactly 2 PlaceBid refs in PurchaseFlow.lua OnAccept, found {len(place_bid_hits)}: {place_bid_hits}")
 
-    print("[PASS] Safety invariants: PlaceBid strictly inside popup OnAccept; no carried= in Evaluator.lua or Scanner.lua")
+    # 2. Never pass/assign carried= anywhere across all addon files
+    if carried_hits:
+        detail = ", ".join(f"{f}:{ln}" for f, ln in carried_hits)
+        raise CheckFailure(f"AST safety violation: forbidden 'carried' key assignment at {detail}")
+
+    # 3. Never call ReplicateItems() automatically anywhere across all addon files
+    if replicate_calls:
+        detail = ", ".join(f"{f}:{ln}" for f, ln in replicate_calls)
+        raise CheckFailure(f"AST safety violation: forbidden ReplicateItems() call at {detail}")
+
+    print("[PASS] AST safety invariants: PlaceBid strictly inside PurchaseFlow.lua popup OnAccept (2 refs); 0 carried= keys; 0 ReplicateItems() calls across all 10 addon files")
 
 
 def check_packaging_and_scripts() -> None:
@@ -205,7 +367,7 @@ def check_packaging_and_scripts() -> None:
         raise CheckFailure(".pkgmeta missing 'package-as: ForeverAuctionUpgrades'")
     if "ForeverAuctionUpgrades/ForeverAuctionUpgrades: ForeverAuctionUpgrades" not in pkgmeta:
         raise CheckFailure(".pkgmeta missing move-folders mapping 'ForeverAuctionUpgrades/ForeverAuctionUpgrades: ForeverAuctionUpgrades'")
-    for ignored in ("README.md", "CHANGELOG.md", "CONTRIBUTING.md", "scripts", "tests", "assets", ".github", ".gitignore"):
+    for ignored in ("README.md", "CHANGELOG.md", "CONTRIBUTING.md", "GLOSSARY.md", "docs", "scripts", "tests", "assets", ".github", ".gitignore"):
         if f"- {ignored}" not in pkgmeta:
             raise CheckFailure(f".pkgmeta should ignore '{ignored}'")
     if "- Media" in pkgmeta or "ForeverAuctionUpgrades/Media" in pkgmeta:
@@ -217,9 +379,31 @@ def check_packaging_and_scripts() -> None:
         if not (REPO_ROOT / req_doc).is_file():
             raise CheckFailure(f"Missing required repository file: {req_doc}")
 
+    ignored_entries: Set[str] = set()
+    in_ignore = False
+    for raw_line in pkgmeta.splitlines():
+        if raw_line.strip().startswith("ignore:"):
+            in_ignore = True
+            continue
+        if in_ignore:
+            if raw_line.startswith("  - ") or raw_line.startswith("- "):
+                ignored_entries.add(raw_line.split("- ", 1)[1].strip())
+            elif raw_line.strip() and not raw_line.startswith(" "):
+                in_ignore = False
+
+    allowed_packaged = {".git", ".pkgmeta", "ForeverAuctionUpgrades", "LICENSE"}
+    unignored_root = []
+    for entry in sorted(REPO_ROOT.iterdir(), key=lambda p: p.name):
+        if entry.name not in allowed_packaged and entry.name not in ignored_entries:
+            unignored_root.append(entry.name)
+    if unignored_root:
+        raise CheckFailure(f"Top-level path(s) missing from .pkgmeta ignore list: {unignored_root}")
+
     ci_wf = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     if "tests/test_addon.py" not in ci_wf:
         raise CheckFailure("ci.yml missing tests/test_addon.py execution")
+    if "FAU_FORCE_PYTHON_VM=1" not in ci_wf:
+        raise CheckFailure("ci.yml missing FAU_FORCE_PYTHON_VM=1 dual-runtime test step")
 
     wf = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     if "tests/test_addon.py" not in wf:
@@ -238,7 +422,22 @@ def check_packaging_and_scripts() -> None:
     if not os.access(sh_path, os.X_OK):
         raise CheckFailure("scripts/install-local.sh is not executable (+x)")
 
-    print("[PASS] Packaging (.pkgmeta incl. assets ignore, release.yml) & scripts/install-local.sh (bash -n, +x)")
+    ps1_path = REPO_ROOT / "scripts" / "install-local.ps1"
+    pwsh_bin = shutil.which("pwsh")
+    if pwsh_bin:
+        ps_cmd = (
+            f"$errors = $null; "
+            f"[System.Management.Automation.Language.Parser]::ParseFile('{ps1_path}', [ref]$null, [ref]$errors) | Out-Null; "
+            f"if ($errors -and $errors.Count -gt 0) {{ $errors | ForEach-Object {{ Write-Error $_.Message }}; exit 1 }}"
+        )
+        ps_res = subprocess.run([pwsh_bin, "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True)
+        if ps_res.returncode != 0:
+            raise CheckFailure(f"pwsh syntax check failed on scripts/install-local.ps1: {ps_res.stderr.strip()}")
+        print("[PASS] PowerShell check: scripts/install-local.ps1 parsed cleanly via pwsh")
+    else:
+        print("[INFO] pwsh not installed; skipping scripts/install-local.ps1 syntax check")
+
+    print("[PASS] Packaging (.pkgmeta dry-run ignore coverage, ci.yml, release.yml) & scripts/install-local.sh (bash -n, +x)")
 
 
 def check_media_and_assets() -> None:
@@ -286,7 +485,8 @@ def check_media_and_assets() -> None:
 
 def run_behavioral_tests() -> None:
     test_script = REPO_ROOT / "tests" / "run_tests.lua"
-    native_lua = shutil.which("lua5.1") or shutil.which("luajit") or shutil.which("lua")
+    force_py_vm = os.environ.get("FAU_FORCE_PYTHON_VM", "") == "1"
+    native_lua = None if force_py_vm else (shutil.which("lua5.1") or shutil.which("luajit") or shutil.which("lua"))
     if native_lua:
         print(f"[INFO] Running tests/run_tests.lua with native interpreter: {native_lua}")
         res = subprocess.run([native_lua, str(test_script)], cwd=str(REPO_ROOT), capture_output=True, text=True)
@@ -296,7 +496,8 @@ def run_behavioral_tests() -> None:
         if res.returncode != 0:
             raise CheckFailure(f"Native Lua test suite failed with exit code {res.returncode}")
     else:
-        print("[INFO] No native lua/lua5.1/luajit binary installed; executing tests/run_tests.lua via strict Python Lua 5.1 VM (tests/lua51_engine.py)")
+        reason = "FAU_FORCE_PYTHON_VM=1" if force_py_vm else "No native lua/lua5.1/luajit binary installed"
+        print(f"[INFO] {reason}; executing tests/run_tests.lua via strict Python Lua 5.1 VM (tests/lua51_engine.py)")
         vm = LuaVM(base_dir=str(REPO_ROOT))
         vm.run_file(str(test_script))
 

@@ -192,6 +192,14 @@ local CLASS_WEAPON_PROFICIENCIES = {
     },
 }
 
+local NON_DUAL_WIELD_CLASSES = {
+    MAGE = true,
+    PRIEST = true,
+    WARLOCK = true,
+    DRUID = true,
+    PALADIN = true,
+}
+
 local DEFAULT_WEAPON_PROFICIENCIES = {
     "Axe1H", "Axe2H", "Bows", "Guns", "Mace1H", "Mace2H", "Polearm",
     "Sword1H", "Sword2H", "Staff", "Unarmed", "Dagger", "Thrown", "Crossbow", "Wand",
@@ -280,18 +288,10 @@ local EQUIP_LOC_LABELS = {
 }
 
 function Char:GetFLB()
-    local flb = ForeverLevelingBiS_API
-    if type(flb) ~= "table" then
-        return nil, "ForeverLevelingBiS is not installed or enabled (ForeverLevelingBiS_API missing)."
+    if NS.ItemIntel and type(NS.ItemIntel.GetAPI) == "function" then
+        return NS.ItemIntel:GetAPI()
     end
-    if type(flb.version) ~= "number" or flb.version < MIN_FLB_VERSION then
-        return nil, string.format(
-            "ForeverLevelingBiS API v%s is unsupported (v%d+ required).",
-            tostring(flb.version),
-            MIN_FLB_VERSION
-        )
-    end
-    return flb, nil
+    return nil, "ItemIntel module is not loaded."
 end
 
 function Char:GetPlayerProfile()
@@ -370,7 +370,7 @@ local function appendFilter(filters, classID, subClassID, inventoryType)
     filters[#filters + 1] = entry
 end
 
-function Char:GetBrowseClassFilters(classFile, includeWeapons, includeArmor, slotFilter)
+function Char:GetBrowseClassFilters(classFile, includeWeapons, includeArmor, slotFilter, maxLevel)
     if includeWeapons == nil then
         includeWeapons = true
     end
@@ -384,6 +384,20 @@ function Char:GetBrowseClassFilters(classFile, includeWeapons, includeArmor, slo
     elseif type(UnitClass) == "function" then
         local _, englishClass = UnitClass("player")
         key = englishClass and string.upper(englishClass) or nil
+    end
+
+    local effectiveMaxLevel = tonumber(maxLevel)
+    local function isArmorAllowedAtLevel(armorName)
+        if effectiveMaxLevel == nil or effectiveMaxLevel >= 40 then
+            return true
+        end
+        if armorName == "Mail" and (key == "HUNTER" or key == "SHAMAN") then
+            return false
+        end
+        if armorName == "Plate" and (key == "WARRIOR" or key == "PALADIN") then
+            return false
+        end
+        return true
     end
 
     local armorClassID = getItemClass("Armor", 4)
@@ -401,7 +415,7 @@ function Char:GetBrowseClassFilters(classFile, includeWeapons, includeArmor, slo
                 local invType = getInventoryType(armorSlotInvType)
                 for i = 1, #armorNames do
                     local name = armorNames[i]
-                    if WEARABLE_ARMOR_SUBCLASSES[name] then
+                    if WEARABLE_ARMOR_SUBCLASSES[name] and isArmorAllowedAtLevel(name) then
                         appendFilter(filters, armorClassID, getArmorSubclass(name, ARMOR_SUBCLASS_DEFAULTS[name]), invType)
                     end
                 end
@@ -413,7 +427,7 @@ function Char:GetBrowseClassFilters(classFile, includeWeapons, includeArmor, slo
                 local robeType = getInventoryType("IndexRobeType")
                 for i = 1, #armorNames do
                     local name = armorNames[i]
-                    if WEARABLE_ARMOR_SUBCLASSES[name] then
+                    if WEARABLE_ARMOR_SUBCLASSES[name] and isArmorAllowedAtLevel(name) then
                         local subID = getArmorSubclass(name, ARMOR_SUBCLASS_DEFAULTS[name])
                         appendFilter(filters, armorClassID, subID, chestType)
                         appendFilter(filters, armorClassID, subID, robeType)
@@ -503,7 +517,7 @@ function Char:GetBrowseClassFilters(classFile, includeWeapons, includeArmor, slo
                     getInventoryType("IndexHoldableType")
                 )
             end
-            if includeWeapons then
+            if includeWeapons and not (key and NON_DUAL_WIELD_CLASSES[key]) then
                 local weaponType = getInventoryType("IndexWeaponType")
                 local offHandType = getInventoryType("IndexWeaponoffhandType")
                 for i = 1, #weaponNames do
@@ -547,7 +561,9 @@ function Char:GetBrowseClassFilters(classFile, includeWeapons, includeArmor, slo
     if includeArmor then
         for i = 1, #armorNames do
             local name = armorNames[i]
-            appendFilter(filters, armorClassID, getArmorSubclass(name, ARMOR_SUBCLASS_DEFAULTS[name]))
+            if isArmorAllowedAtLevel(name) then
+                appendFilter(filters, armorClassID, getArmorSubclass(name, ARMOR_SUBCLASS_DEFAULTS[name]))
+            end
         end
     end
 

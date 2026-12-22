@@ -9,6 +9,8 @@ ignore:
   - README.md
   - CHANGELOG.md
   - CONTRIBUTING.md
+  - GLOSSARY.md
+  - docs
   - assets
   - scripts
   - tests

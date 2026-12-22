@@ -9,7 +9,7 @@ local ICON_NAME = "ForeverAuctionUpgrades"
 local isRegistered = false
 local ldbObject = nil
 local registeredIconLib = nil
-local fallbackDB = { hide = false }
+local localFallbackDB = { hide = false }
 
 local function getMinimapDB()
     if type(NS.GetMinimapDB) == "function" then
@@ -18,13 +18,7 @@ local function getMinimapDB()
             return db
         end
     end
-    if type(ForeverAuctionUpgradesDB) == "table" then
-        if type(ForeverAuctionUpgradesDB.minimap) ~= "table" then
-            ForeverAuctionUpgradesDB.minimap = { hide = false }
-        end
-        return ForeverAuctionUpgradesDB.minimap
-    end
-    return fallbackDB
+    return localFallbackDB
 end
 
 local function getLibrary(name)
@@ -46,6 +40,9 @@ local function getLibrary(name)
 end
 
 local function isAuctionHouseOpen()
+    if NS.UI and type(NS.UI.IsAuctionHouseOpen) == "function" then
+        return NS.UI:IsAuctionHouseOpen()
+    end
     return AuctionHouseFrame and type(AuctionHouseFrame.IsShown) == "function" and AuctionHouseFrame:IsShown() and true or false
 end
 
@@ -68,11 +65,8 @@ function Minimap:Init()
                 icon = NS.EMBLEM_TEXTURE or "Interface\\AddOns\\ForeverAuctionUpgrades\\Media\\Emblem",
                 OnClick = function(_, button)
                     if button == "RightButton" then
-                        if isAuctionHouseOpen() and NS.UI and type(NS.UI.StartScan) == "function" then
-                            if type(NS.UI.Show) == "function" then
-                                NS.UI:Show()
-                            end
-                            NS.UI:StartScan()
+                        if isAuctionHouseOpen() and NS.UI and type(NS.UI.RequestScanFromLauncher) == "function" then
+                            NS.UI:RequestScanFromLauncher()
                         elseif NS.UI and type(NS.UI.Toggle) == "function" then
                             NS.UI:Toggle()
                         end
@@ -86,7 +80,8 @@ function Minimap:Init()
                     if not tooltip or type(tooltip.AddLine) ~= "function" then
                         return
                     end
-                    tooltip:AddLine("Forever Auction Upgrades v" .. tostring(NS.VERSION or "0.1.1"), 1, 0.82, 0)
+                    local versionSuffix = (NS.VERSION and NS.VERSION ~= "") and (" v" .. tostring(NS.VERSION)) or ""
+                    tooltip:AddLine("Forever Auction Upgrades" .. versionSuffix, 1, 0.82, 0)
                     tooltip:AddLine("Left-click: Toggle Upgrade Finder", 1, 1, 1)
                     tooltip:AddLine("Right-click: Scan Auction House (when open)", 0.8, 0.8, 0.8)
                 end,

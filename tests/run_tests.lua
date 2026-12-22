@@ -714,9 +714,13 @@ end
 
 local TOC_FILES = {
     "ForeverAuctionUpgrades/Core.lua",
+    "ForeverAuctionUpgrades/SuffixCache.lua",
+    "ForeverAuctionUpgrades/ItemIntel.lua",
     "ForeverAuctionUpgrades/Character.lua",
     "ForeverAuctionUpgrades/Evaluator.lua",
+    "ForeverAuctionUpgrades/PurchaseFlow.lua",
     "ForeverAuctionUpgrades/Scanner.lua",
+    "ForeverAuctionUpgrades/Session.lua",
     "ForeverAuctionUpgrades/Minimap.lua",
     "ForeverAuctionUpgrades/UI.lua",
 }
@@ -1434,23 +1438,23 @@ test("F3: UI filter cycling (specLine, lookAhead, quality, slot, sort), live FLB
     NS.UI:RefreshResults()
     assertEq(#NS.UI.results, 2, "1004 hidden when lookAhead=0")
 
-    -- Cycle spec line -> line 2 halves gain in mock
-    NS.UI:CycleSpecLine(1)
+    -- Switch spec line -> line 2 halves gain in mock
+    NS.UI:SelectFilterValue("specLine", 2)
     assertEq(NS.GetOption("specLine"), 2)
     assertEq(NS.UI.results[1].gain, 1.0, "Off-spec line 2 should pass line=2 to FLB.GetGain")
 
-    -- Cycle back to line 1
-    NS.UI:CycleSpecLine(1)
+    -- Switch back to line 1
+    NS.UI:SelectFilterValue("specLine", 1)
     assertEq(NS.GetOption("specLine"), 1)
     assertEq(NS.UI.results[1].gain, 2.0)
 
-    -- Cycle lookAhead -> +3 enables includeLater -> 1004 appears
-    NS.UI:CycleLookAhead(1)
+    -- Switch lookAhead -> +3 enables includeLater -> 1004 appears
+    NS.UI:SelectFilterValue("lookAheadLevels", 3)
     assertEq(NS.GetOption("lookAheadLevels"), 3)
     assertEq(#NS.UI.results, 3)
 
-    -- Cycle minQuality -> Rare+ (3) excludes Uncommon 1001
-    NS.UI:CycleQuality(1)
+    -- Switch minQuality -> Rare+ (3) excludes Uncommon 1001
+    NS.UI:SelectFilterValue("minQuality", 3)
     assertEq(NS.GetOption("minQuality"), 3)
     assertEq(#NS.UI.results, 2)
 
@@ -1680,7 +1684,7 @@ test("G4: Progressive streaming (onPartial) renders upgrades live in UI during S
     assertTrue(NS.Scanner:IsScanning(), "Scanner should still be in Stage 2")
     assertEq(#NS.UI.results, 1, "UI must already display Stage 1 upgrade via onPartial while Stage 2 runs")
     assertEq(NS.UI.results[1].itemID, 1001)
-    assertContains(NS.UI.statusMessage, "1 upgrades found", "Live scan status should show streamed upgrade count")
+    assertContains(NS.UI.statusMessage, "1 upgrade found", "Live scan status should show streamed upgrade count")
 
     -- Finish Stage 2 -> both upgrades present
     fireEvent("ITEM_SEARCH_RESULTS_UPDATED", kSuffix)
@@ -1784,13 +1788,13 @@ test("G6: Slot 2-column dropdown list UI, close triggers (toggle/click/Escape/Hi
     assertEq(NS.GetOption("detailLimit"), 0)
     assertTrue(NS.UI.depthButton:IsEnabled(), "depthButton enabled in BALANCED mode")
 
-    NS.UI:SelectScanMode("FAST")
+    NS.UI:SelectFilterValue("scanMode", "FAST")
     assertEq(NS.GetOption("scanMode"), "FAST")
     assertFalse(NS.UI.depthButton:IsEnabled(), "depthButton must be disabled in FAST mode")
 
-    NS.UI:SelectScanMode("EXACT")
+    NS.UI:SelectFilterValue("scanMode", "EXACT")
     assertTrue(NS.UI.depthButton:IsEnabled(), "depthButton enabled in EXACT mode")
-    NS.UI:SelectDetailLimit(200)
+    NS.UI:SelectFilterValue("detailLimit", 200)
     assertEq(NS.GetOption("detailLimit"), 200)
 
     local scanOpts = NS.UI:BuildScanOptions()
@@ -2053,6 +2057,1897 @@ test("I3: Uncapped Depth (All >80), explicit cap telemetry, FLB base-item pre-pr
     -- Both 4002 (suffix) AND 1001 (non-suffix) must be queued in EXACT mode!
     assertEq(NSReload.Scanner:GetLastScanStats().detailQueued, 2, "EXACT mode must queue all surviving items (suffix + non-suffix)")
     NSReload.Scanner:Cancel()
+end)
+
+-- J. Milestone 1: Unified Options (C1), FLB.UPGRADE_GAIN fix, AutoLevel clamp, Per-Char isolation, UI/Character fixes
+test("J1: FLB.UPGRADE_GAIN propagates through UI:BuildEvalOptions() -> Evaluator when minGain is unset", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    assertEq(NS.GetOption("minGain"), nil, "minGain must default to nil so FLB.UPGRADE_GAIN is respected")
+    assertEq(NS.UI:BuildEvalOptions().minGain, nil, "UI:BuildEvalOptions must NOT force 0.05 when minGain is unset")
+
+    NS.UI.rawListings = {
+        { itemID = 1001, buyoutCopper = 10000, auctionID = 1, isEstimate = false }, -- gain 2.0
+        { itemID = 1002, buyoutCopper = 20000, auctionID = 2, isEstimate = false }, -- gain 5.0
+        { itemID = 1003, buyoutCopper = 30000, auctionID = 3, isEstimate = false }, -- gain 10.0
+        { itemID = 1007, buyoutCopper = 5000, auctionID = 4, isEstimate = false },  -- gain 0.02
+    }
+
+    -- FLB.UPGRADE_GAIN = 3.0 should exclude 1001 (2.0) and 1007 (0.02) via UI:RefreshResults()
+    ForeverLevelingBiS_API.UPGRADE_GAIN = 3.0
+    NS.UI:RefreshResults()
+    assertEq(#NS.UI.results, 2, "UI:RefreshResults should honor FLB.UPGRADE_GAIN=3.0 when minGain is unset")
+
+    -- FLB omits UPGRADE_GAIN -> fallback to 0.05 (excludes 1007 at 0.02, includes 1001/1002/1003)
+    ForeverLevelingBiS_API.UPGRADE_GAIN = nil
+    NS.UI:RefreshResults()
+    assertEq(#NS.UI.results, 3, "Should fall back to 0.05 when FLB.UPGRADE_GAIN is nil")
+
+    -- Explicit user minGain via EditBox overrides FLB.UPGRADE_GAIN
+    ForeverLevelingBiS_API.UPGRADE_GAIN = 3.0
+    NS.UI.minGainEdit:SetText("0.01")
+    NS.UI.minGainEdit:GetScript("OnEnterPressed")(NS.UI.minGainEdit)
+    assertEq(NS.GetOption("minGain"), 0.01)
+    assertEq(NS.UI:BuildEvalOptions().minGain, 0.01)
+    assertEq(#NS.UI.results, 4, "Explicit minGain=0.01 must include 1007 even when FLB.UPGRADE_GAIN=3.0")
+
+    -- Clearing EditBox resets minGain to nil (re-inheriting FLB.UPGRADE_GAIN)
+    NS.UI.minGainEdit:SetText("")
+    NS.UI.minGainEdit:GetScript("OnEditFocusLost")(NS.UI.minGainEdit)
+    assertEq(NS.GetOption("minGain"), nil)
+    assertEq(#NS.UI.results, 2, "Clearing minGain must restore FLB.UPGRADE_GAIN=3.0 inheritance")
+
+    -- Explicit minGain reset by NS.ResetOptions()
+    NS.SetOption("minGain", 8.0)
+    assertEq(NS.GetOption("minGain"), 8.0)
+    NS.ResetOptions()
+    assertEq(NS.GetOption("minGain"), nil, "ResetOptions must clear minGain back to nil")
+end)
+
+test("J2: NS.ComputeAutoLevelRange clamping & Scanner using minLevelOffset instead of hardcoded -10", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local mn, mx = NS.ComputeAutoLevelRange(40, 0, 10)
+    assertEq(mn, 30); assertEq(mx, 40)
+
+    mn, mx = NS.ComputeAutoLevelRange(5, 0, 10)
+    assertEq(mn, 1); assertEq(mx, 5)
+
+    mn, mx = NS.ComputeAutoLevelRange(58, 5, 10)
+    assertEq(mn, 48); assertEq(mx, 60)
+
+    mn, mx = NS.ComputeAutoLevelRange(75, 5, 10)
+    assertEq(mn, 60); assertEq(mx, 60)
+
+    mn, mx = NS.ComputeAutoLevelRange(0, -3, -5)
+    assertEq(mn, 1); assertEq(mx, 1)
+
+    -- Scanner honors custom minLevelOffset and clamps maxLevel <= 60
+    Mock.playerLevel = 58
+    NS.SetOption("minLevelOffset", 5)
+    NS.Scanner:StartBrowseScan({ lookAheadLevels = 10 }, nil, function() end)
+    assertEq(Mock.browseQueries[1].minLevel, 53, "Scanner must use configured minLevelOffset=5 (not hardcoded 10)")
+    assertEq(Mock.browseQueries[1].maxLevel, 60, "Scanner must clamp maxLevel <= 60")
+    NS.Scanner:Cancel()
+end)
+
+test("J3: CHAR_OPTION_KEYS per-character isolation across alts", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Main character settings
+    NS.SetOption("maxGold", 25.5)
+    NS.SetOption("specLine", 2)
+    NS.SetOption("slotFilter", "HEAD")
+    NS.SetOption("autoLevel", false)
+    NS.SetOption("manualMinLevel", 20)
+    NS.SetOption("manualMaxLevel", 35)
+    NS.SetOption("lookAheadLevels", 5)
+
+    -- Account-wide settings
+    NS.SetOption("scanMode", "EXACT")
+    NS.SetOption("sortMode", "GAIN")
+    NS.SetOption("minQuality", 3)
+    NS.SetOption("detailLimit", 200)
+    NS.SetOption("dedupeByItem", false)
+
+    -- Save main's per-char table and switch to a brand-new alt
+    local mainCharDB = ForeverAuctionUpgradesCharDB
+    ForeverAuctionUpgradesCharDB = {}
+
+    assertEq(NS.GetOption("maxGold"), 0, "Alt should get default maxGold")
+    assertEq(NS.GetOption("specLine"), 1, "Alt should get default specLine")
+    assertEq(NS.GetOption("slotFilter"), "ALL", "Alt should get default slotFilter")
+    assertEq(NS.GetOption("autoLevel"), true, "Alt should get default autoLevel")
+    assertEq(NS.GetOption("manualMinLevel"), 1, "Alt should get default manualMinLevel")
+    assertEq(NS.GetOption("manualMaxLevel"), 60, "Alt should get default manualMaxLevel")
+    assertEq(NS.GetOption("lookAheadLevels"), 0, "Alt should get default lookAheadLevels")
+
+    -- Account-wide options remain shared
+    assertEq(NS.GetOption("scanMode"), "EXACT", "scanMode is account-wide")
+    assertEq(NS.GetOption("sortMode"), "GAIN", "sortMode is account-wide")
+    assertEq(NS.GetOption("minQuality"), 3, "minQuality is account-wide")
+    assertEq(NS.GetOption("detailLimit"), 200, "detailLimit is account-wide")
+    assertEq(NS.GetOption("dedupeByItem"), false, "dedupeByItem is account-wide")
+
+    -- Mutating alt does not affect main
+    NS.SetOption("maxGold", 2.25)
+    ForeverAuctionUpgradesCharDB = mainCharDB
+    assertEq(NS.GetOption("maxGold"), 25.5, "Main's maxGold must be isolated from alt")
+    assertEq(NS.GetOption("slotFilter"), "HEAD", "Main's slotFilter must be isolated from alt")
+end)
+
+test("J4: UI decimal maxGold parsing and manual Min <= Max level clamping", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Decimal maxGold: "0.5" -> 5000 copper
+    NS.UI.maxGoldEdit:SetText("0.5")
+    NS.UI.maxGoldEdit:GetScript("OnEnterPressed")(NS.UI.maxGoldEdit)
+    assertEq(NS.GetOption("maxGold"), 0.5)
+    assertEq(NS.UI:BuildScanOptions().maxBudgetCopper, 5000)
+    assertEq(NS.UI:BuildEvalOptions().maxBudgetCopper, 5000)
+
+    -- Decimal maxGold: "1.25" -> 12500 copper
+    NS.UI.maxGoldEdit:SetText("1.25")
+    NS.UI.maxGoldEdit:GetScript("OnEditFocusLost")(NS.UI.maxGoldEdit)
+    assertEq(NS.GetOption("maxGold"), 1.25)
+    assertEq(NS.UI:BuildScanOptions().maxBudgetCopper, 12500)
+
+    -- Negative / non-numeric maxGold clamps to 0
+    NS.UI.maxGoldEdit:SetText("-3.5")
+    NS.UI.maxGoldEdit:GetScript("OnEnterPressed")(NS.UI.maxGoldEdit)
+    assertEq(NS.GetOption("maxGold"), 0)
+
+    -- Manual Min <= Max clamping within [1, 60]
+    NS.SetOption("autoLevel", false)
+    NS.SetOption("manualMinLevel", 10)
+    NS.SetOption("manualMaxLevel", 30)
+
+    -- Pushing Min above Max raises Max to match
+    NS.UI.minLevelEdit:SetText("45")
+    NS.UI.minLevelEdit:GetScript("OnEnterPressed")(NS.UI.minLevelEdit)
+    assertEq(NS.GetOption("manualMinLevel"), 45)
+    assertEq(NS.GetOption("manualMaxLevel"), 45)
+    assertEq(NS.UI.maxLevelEdit:GetText(), "45")
+
+    -- Pushing Max below Min lowers Min to match
+    NS.UI.maxLevelEdit:SetText("20")
+    NS.UI.maxLevelEdit:GetScript("OnEditFocusLost")(NS.UI.maxLevelEdit)
+    assertEq(NS.GetOption("manualMinLevel"), 20)
+    assertEq(NS.GetOption("manualMaxLevel"), 20)
+    assertEq(NS.UI.minLevelEdit:GetText(), "20")
+
+    -- Out-of-bounds values clamp to [1, 60]
+    NS.UI.maxLevelEdit:SetText("99")
+    NS.UI.maxLevelEdit:GetScript("OnEnterPressed")(NS.UI.maxLevelEdit)
+    assertEq(NS.GetOption("manualMaxLevel"), 60)
+
+    NS.UI.minLevelEdit:SetText("0")
+    NS.UI.minLevelEdit:GetScript("OnEnterPressed")(NS.UI.minLevelEdit)
+    assertEq(NS.GetOption("manualMinLevel"), 1)
+end)
+
+test("J5: Character.lua level < 40 armor filters and non-dual-wield OFFHAND filtering", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local function armorSubs(classFile, maxLevel, slot)
+        local f = NS.Char:GetBrowseClassFilters(classFile, false, true, slot, maxLevel)
+        local set = {}
+        for i = 1, #f do
+            if f[i].classID == 4 then
+                set[f[i].subClassID] = true
+            end
+        end
+        return set
+    end
+
+    -- Level 39 excludes Mail (3) for Hunter/Shaman and Plate (4) for Warrior/Paladin
+    assertFalse(armorSubs("HUNTER", 39, "ALL")[3], "Hunter <40 must exclude Mail")
+    assertFalse(armorSubs("SHAMAN", 39, "ALL")[3], "Shaman <40 must exclude Mail")
+    assertFalse(armorSubs("WARRIOR", 39, "ALL")[4], "Warrior <40 must exclude Plate")
+    assertTrue(armorSubs("WARRIOR", 39, "ALL")[3], "Warrior <40 must still include Mail")
+    assertFalse(armorSubs("PALADIN", 39, "HEAD")[4], "Paladin HEAD <40 must exclude Plate")
+    assertFalse(armorSubs("PALADIN", 39, "CHEST")[4], "Paladin CHEST <40 must exclude Plate")
+
+    -- Level 40 includes Mail & Plate again
+    assertTrue(armorSubs("HUNTER", 40, "ALL")[3], "Hunter >=40 must include Mail")
+    assertTrue(armorSubs("SHAMAN", 40, "ALL")[3], "Shaman >=40 must include Mail")
+    assertTrue(armorSubs("WARRIOR", 40, "ALL")[4], "Warrior >=40 must include Plate")
+    assertTrue(armorSubs("PALADIN", 40, "ALL")[4], "Paladin >=40 must include Plate")
+
+    -- Non-dual-wield classes exclude 1H/OH weapons (classID=2) from OFFHAND
+    local nonDW = { "MAGE", "PRIEST", "WARLOCK", "DRUID", "PALADIN" }
+    for i = 1, #nonDW do
+        local cls = nonDW[i]
+        local off = NS.Char:GetBrowseClassFilters(cls, true, true, "OFFHAND")
+        for j = 1, #off do
+            assertTrue(off[j].classID ~= 2, cls .. " OFFHAND must exclude weapon classID=2")
+        end
+        assertTrue(#off >= 1, cls .. " OFFHAND must still include holdable/shield")
+    end
+    -- Paladin OFFHAND keeps Shield (6) and Holdable (0)
+    local palOff = NS.Char:GetBrowseClassFilters("PALADIN", true, true, "OFFHAND")
+    assertEq(#palOff, 2, "Paladin OFFHAND should have Shield + Holdable only")
+
+    -- Dual-wield classes keep 1H/OH weapons in OFFHAND
+    local dw = { "WARRIOR", "ROGUE", "HUNTER", "SHAMAN" }
+    for i = 1, #dw do
+        local cls = dw[i]
+        local off = NS.Char:GetBrowseClassFilters(cls, true, true, "OFFHAND")
+        local hasWeapon = false
+        for j = 1, #off do
+            if off[j].classID == 2 then hasWeapon = true end
+        end
+        assertTrue(hasWeapon, cls .. " OFFHAND must keep 1H/OH weapons")
+    end
+
+    -- Scanner forwards computed maxLevel to Character.lua (level 30 Warrior excludes Plate)
+    Mock.playerClass = "WARRIOR"
+    Mock.playerLevel = 30
+    NS.Scanner:StartBrowseScan({ lookAheadLevels = 0 }, nil, function() end)
+    local foundPlate = false
+    for i = 1, #Mock.browseQueries[1].itemClassFilters do
+        local flt = Mock.browseQueries[1].itemClassFilters[i]
+        if flt.classID == 4 and flt.subClassID == 4 then foundPlate = true end
+    end
+    assertFalse(foundPlate, "Scanner for Lv 30 Warrior must exclude Plate")
+    NS.Scanner:Cancel()
+end)
+
+test("J6: Core.lua NS.NormalizeScanMode migration, hookFLB pcall resilience, and Minimap NS.VERSION", function()
+    resetEnvironment()
+    -- Legacy SavedVariables with exactBuyoutsOnly=true and no scanMode
+    ForeverAuctionUpgradesDB = { options = { exactBuyoutsOnly = true } }
+    ForeverLevelingBiS_API.OnChanged = function() error("boom OnChanged") end
+    ForeverLevelingBiS_API.OnWishListChanged = function() error("boom OnWishListChanged") end
+    local NS = loadAddon()
+
+    assertEq(NS.GetOption("scanMode"), "EXACT", "Legacy exactBuyoutsOnly=true must migrate to scanMode=EXACT")
+    assertEq(NS.NormalizeScanMode("fast"), "FAST")
+    assertEq(NS.NormalizeScanMode({ fastScan = true }), "FAST")
+    assertEq(NS.NormalizeScanMode({ scanMode = "INVALID" }), "BALANCED")
+    assertEq(NS.NormalizeScanMode(nil), "BALANCED")
+
+    -- Verify Minimap tooltip uses NS.VERSION directly
+    local ttLines = {}
+    local ldbObj = Mock.ldbObjects["ForeverAuctionUpgrades"]
+    ldbObj.OnTooltipShow({ AddLine = function(_, line) table.insert(ttLines, line) end })
+    assertContains(ttLines[1], "v" .. NS.VERSION)
+end)
+
+-- K. Milestone 2: SuffixCache (C4) & ItemIntel (C5) deep module integration tests
+test("K1: SuffixCache true LRU eviction, missing-DB fallback, malformed cleanup, and itemLevel=0 non-collision", function()
+    resetEnvironment()
+    local NS = loadAddon()
+    local cache = NS.SuffixCache
+
+    -- 1) Missing-DB in-memory fallback
+    local isPersist = cache:Init(nil, function() return 100 end)
+    assertFalse(isPersist, "Init(nil) must report persistent=false")
+    assertEq(cache:Count(), 0)
+    assertTrue(cache:Set({ itemID = 1001, itemLevel = 42, itemSuffix = 10 }, "link-42"))
+    assertFalse(cache:Set({ itemID = 1001, itemLevel = 42, itemSuffix = 0 }, "non-suffix"))
+    assertEq(cache:Count(), 1)
+
+    -- 2) itemLevel=0 non-collision: level 42 must NOT collide with level 0!
+    assertTrue(cache:Set({ itemID = 1001, itemLevel = 0, itemSuffix = 10 }, "link-0"))
+    assertEq(cache:Get({ itemID = 1001, itemLevel = 42, itemSuffix = 10 }), "link-42")
+    assertEq(cache:Get({ itemID = 1001, itemLevel = 0, itemSuffix = 10 }), "link-0")
+    assertEq(cache:Get({ itemID = 1001, itemLevel = 99, itemSuffix = 10 }), nil, "Missing itemLevel=99 must NOT fall back to itemLevel=0")
+
+    -- 3) Deterministic LRU eviction even when clock returns the same timestamp!
+    local backing = {
+        ["bad_non_table"] = "oops",
+        ["bad_empty"] = { link = "", t = 5 },
+    }
+    assertTrue(cache:Init(backing, function() return 500 end))
+    assertEq(cache:Count(), 0, "Malformed SavedVariables entries must be sanitized on Init")
+    cache:Set({ itemID = 1, itemLevel = 10, itemSuffix = 1 }, "A", 3)
+    cache:Set({ itemID = 2, itemLevel = 10, itemSuffix = 2 }, "B", 3)
+    cache:Set({ itemID = 3, itemLevel = 10, itemSuffix = 3 }, "C", 3)
+    -- Touch A so B becomes least-recently-used
+    assertEq(cache:Get({ itemID = 1, itemLevel = 10, itemSuffix = 1 }), "A")
+    cache:Set({ itemID = 4, itemLevel = 10, itemSuffix = 4 }, "D", 3)
+    assertEq(cache:Count(), 3)
+    assertEq(cache:Get({ itemID = 2, itemLevel = 10, itemSuffix = 2 }), nil, "LRU entry B must be evicted")
+    assertEq(cache:Get({ itemID = 1, itemLevel = 10, itemSuffix = 1 }), "A", "Touched entry A must survive eviction")
+    assertEq(cache:Get({ itemID = 3, itemLevel = 10, itemSuffix = 3 }), "C")
+    assertEq(cache:Get({ itemID = 4, itemLevel = 10, itemSuffix = 4 }), "D")
+
+    -- 4) Bounded eviction past default MAX_ENTRIES (3000)
+    assertEq(cache:GetMaxEntries(), 3000)
+    local largeBacking = {}
+    cache:Init(largeBacking, function() return 1000 end)
+    for i = 1, 3005 do
+        local key = string.format("%d:40:%d", 10000 + i, i)
+        largeBacking[key] = { link = "L" .. i, t = i }
+    end
+    cache:Init(largeBacking, function() return 4000 end)
+    assertEq(cache:Count(), 3005)
+    local evicted = cache:Prune()
+    assertEq(evicted, 5, "Prune() must evict 5 oldest entries past 3000")
+    assertEq(cache:Count(), 3000)
+    assertEq(cache:Get({ itemID = 10001, itemLevel = 40, itemSuffix = 1 }), nil, "Oldest entry #1 must be evicted")
+    assertEq(cache:Get({ itemID = 10006, itemLevel = 40, itemSuffix = 6 }), "L6", "Entry #6 must survive")
+    local st = cache:GetStats()
+    assertEq(st.evictions, 5)
+    assertTrue(st.persistent)
+
+    -- /fau clearcache delegates to SuffixCache:Clear()
+    cache:Init(ForeverAuctionUpgradesDB.suffixCache)
+    cache:Set({ itemID = 555, itemLevel = 40, itemSuffix = 7 }, "L555")
+    assertEq(NS.GetSuffixCacheCount(), 1)
+    SlashCmdList["FOREVERAUCTIONUPGRADES"]("clearcache")
+    assertEq(NS.GetSuffixCacheCount(), 0)
+end)
+
+test("K2: ItemIntel v4/v6/v8 degradation, never-carried sanitization, and idempotent Subscribe", function()
+    resetEnvironment()
+    local NS = loadAddon()
+    local intel = NS.ItemIntel
+
+    -- Default v8 mock capabilities (telemetry false until a telemetry method exists)
+    assertTrue(intel:IsAvailable())
+    assertTrue(intel:SupportsWishList())
+    assertFalse(intel:SupportsTelemetry())
+    ForeverLevelingBiS_API.GetTotals = function() return { worn = 1, best = 2 } end
+    assertTrue(intel:SupportsTelemetry())
+    assertEq(intel:GetUpgradeThreshold(), 0.05)
+
+    -- Sanitization: caller attempting to pass carried=true must NEVER leak to FLB.GetGain
+    local capturedOpts = nil
+    local subCount = 0
+    local fakeFLB = {
+        version = 6,
+        UPGRADE_GAIN = 0.25,
+        GetGain = function(_, _, opts)
+            capturedOpts = opts
+            return 1.5, false
+        end,
+        ScoreItem = function(_, offHand)
+            assertFalse(offHand, "ScoreItem must always pass false as 2nd arg")
+            return 10.0, false
+        end,
+        GetWishList = function() return {} end,
+        OnChanged = function() subCount = subCount + 1 end,
+    }
+    intel:SetAdapter({ flb = fakeFLB })
+    assertEq(intel:GetVersion(), 6)
+    assertEq(intel:GetUpgradeThreshold(), 0.25)
+
+    local gain = intel:GetGain(1001, { specLine = 1, later = true, carried = true })
+    assertEq(gain, 1.5)
+    assertTrue(capturedOpts ~= nil and capturedOpts.later == true)
+    assertEq(capturedOpts.carried, nil, "ItemIntel must strip carried before calling FLB.GetGain")
+
+    local score = intel:ScoreItem(1001, 1)
+    assertEq(score, 10.0)
+
+    -- Idempotent Subscribe per FLB table identity
+    local c1 = intel:Subscribe(function() end, function() end)
+    local c2 = intel:Subscribe(function() end, function() end)
+    assertTrue(c1 and c2)
+    assertEq(subCount, 1, "Subscribe must only register once per FLB table identity")
+
+    -- v4 degradation: available, no wish list, no telemetry
+    intel:SetAdapter({ flb = { version = 4 } })
+    assertTrue(intel:IsAvailable())
+    assertFalse(intel:SupportsWishList())
+    assertFalse(intel:SupportsTelemetry())
+    assertEq(intel:GetUpgradeThreshold(), 0.05)
+
+    intel:ResetAdapter()
+end)
+
+test("K3: Rich GetSources rep-gated vendor warning suppression and alternatives in Evaluator", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local playerStanding = 5 -- Friendly (below Honored = 6)
+    GetFactionInfoByID = function(factionID)
+        if factionID == 529 then
+            return "Argent Dawn", "desc", playerStanding
+        end
+        return nil
+    end
+
+    Mock.flbSources[1005] = {
+        { type = "vendor", name = "Quartermaster Miranda", zone = "EPL", price = 20000, repFaction = 529, repStanding = 6 },
+        { type = "drop", zone = "Stratholme", npc = "Barthilas", pct = 14.5 },
+        { type = "quest", name = "A Worthy Cause", level = 40 },
+        { type = "crafted", profession = "Blacksmithing", skill = 225, bop = true },
+    }
+
+    -- Rep-blocked: vendorPrice MUST be nil (no false ! badge), vendorRepBlocked = true
+    local resBlocked = NS.Eval:EvaluateListings({
+        { itemID = 1005, buyoutCopper = 60000, auctionID = 901, isEstimate = false },
+    }, {})
+    assertEq(#resBlocked, 1)
+    assertEq(resBlocked[1].vendorPrice, nil, "Rep-blocked vendor must suppress vendorPrice warning")
+    assertTrue(resBlocked[1].vendorRepBlocked, "vendorRepBlocked flag must be set")
+    assertContains(resBlocked[1].vendorRepText, "Honored")
+    assertContains(resBlocked[1].vendorRepText, "Argent Dawn")
+    assertEq(#resBlocked[1].sourceAlternatives, 4)
+
+    -- Now player hits Honored (6): vendorPrice becomes active (20000)!
+    playerStanding = 6
+    NS.ItemIntel:InvalidateCache()
+    local resOpen = NS.Eval:EvaluateListings({
+        { itemID = 1005, buyoutCopper = 60000, auctionID = 901, isEstimate = false },
+    }, {})
+    assertEq(resOpen[1].vendorPrice, 20000, "Accessible vendor must surface vendorPrice=20000")
+    assertFalse(resOpen[1].vendorRepBlocked)
+end)
+
+test("K4: Multi-list and Account GetWishLists() preserving random-suffix itemString and addedBy alt tag", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local bearLink = "|cff0070dd|Hitem:1002::::::777::40:::::|h[Breastplate of the Bear]|h|r"
+    local bearStr = "item:1002::::::777::40:::::"
+    local wrongSuffixLink = "|cff0070dd|Hitem:1002::::::888::40:::::|h[Breastplate of the Owl]|h|r"
+
+    ForeverLevelingBiS_API.GetWishLists = function()
+        return {
+            {
+                name = "Main Raid Prep",
+                account = false,
+                items = {
+                    { id = 1002, itemString = bearStr },
+                },
+            },
+            {
+                name = "Shared BoE Finds",
+                account = true,
+                items = {
+                    { id = 1003, by = "AltMage" },
+                },
+            },
+        }
+    end
+    NS.ItemIntel:InvalidateWishList()
+
+    local entries = NS.ItemIntel:GetWishListEntries()
+    assertEq(#entries, 2)
+    assertEq(entries[1].itemString, bearStr)
+    assertEq(entries[1].listName, "Main Raid Prep")
+    assertFalse(entries[1].isAccount)
+    assertEq(entries[2].itemID, 1003)
+    assertEq(entries[2].listName, "Shared BoE Finds")
+    assertTrue(entries[2].isAccount)
+    assertEq(entries[2].addedBy, "AltMage")
+
+    -- Evaluator attaches wishList metadata and preserves isWishList compatibility
+    local res = NS.Eval:EvaluateListings({
+        { itemID = 1002, itemLink = bearLink, buyoutCopper = 20000, auctionID = 1 },
+        { itemID = 1003, buyoutCopper = 30000, auctionID = 2 },
+        { itemID = 1002, itemLink = wrongSuffixLink, buyoutCopper = 40000, auctionID = 3 },
+    }, { dedupeByItem = false })
+    assertEq(#res, 3)
+    assertTrue(res[1].isWishList)
+    assertEq(res[1].wishListName, "Main Raid Prep")
+    assertFalse(res[1].wishListAccount)
+    assertTrue(res[2].isWishList)
+    assertEq(res[2].wishListName, "Shared BoE Finds")
+    assertTrue(res[2].wishListAccount)
+    assertEq(res[2].wishListBy, "AltMage")
+end)
+
+test("K5: Cached GetCharacterTelemetry() does not re-call GetTotals until invalidated or FLB_CHANGED", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local totalsCalls = 0
+    ForeverLevelingBiS_API.GetTotals = function(line)
+        totalsCalls = totalsCalls + 1
+        return { worn = 42 + line, best = 100 }
+    end
+    ForeverLevelingBiS_API.GetHit = function() return 4 end
+    ForeverLevelingBiS_API.GetWeights = function() return { STR = 2.0, AGI = 1.5 }, { source = "default" } end
+    NS.ItemIntel:InvalidateTelemetry()
+
+    local t1 = NS.ItemIntel:GetCharacterTelemetry(1)
+    local t2 = NS.ItemIntel:GetCharacterTelemetry(1)
+    assertEq(totalsCalls, 1, "GetTotals must be cached per specLine")
+    assertEq(t1.bisPercent, 43)
+    assertEq(t2.hit, 4)
+    assertEq(t2.weights.STR, 2.0)
+
+    -- Different specLine queries once and caches separately
+    local tLine2 = NS.ItemIntel:GetCharacterTelemetry(2)
+    assertEq(totalsCalls, 2)
+    assertEq(tLine2.bisPercent, 44)
+
+    -- InvalidateTelemetry forces refresh
+    NS.ItemIntel:InvalidateTelemetry()
+    NS.ItemIntel:GetCharacterTelemetry(1)
+    assertEq(totalsCalls, 3, "InvalidateTelemetry must trigger fresh GetTotals call")
+
+    -- FLB_CHANGED clears telemetry cache via Subscribe hook
+    for i = 1, #Mock.flbChangedListeners do Mock.flbChangedListeners[i]() end
+    NS.ItemIntel:GetCharacterTelemetry(1)
+    assertEq(totalsCalls, 4, "FLB_CHANGED must invalidate telemetry cache")
+end)
+
+-- L. Milestone 3: Core Ignore/Snapshots, Scanner Adapter/Replicate/WishList/PrePrune, Evaluator C7/Basket
+test("L1: Core ignore/snooze (per-char persistence, alt isolation, session snooze, clear) and priceSnapshots cap (2000)", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Per-character ignore vs session snooze
+    local key1001 = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }
+    local link1002 = "|cff0070dd|Hitem:1002::::::123::40:::::|h[Tiger Chest]|h|r"
+    local key1002 = { itemID = 1002, itemLevel = 44, itemSuffix = 123 }
+
+    assertTrue(NS.IgnoreItem(key1001, false))
+    assertTrue(NS.IgnoreItem(link1002, true)) -- session snooze by link
+    assertTrue(NS.IsItemIgnored(key1001))
+    assertTrue(NS.IsItemIgnored(key1002), "Ignoring by link (ilvl=0) must match itemKey with ilvl=44")
+    assertTrue(NS.IgnoreItem(1003, false))
+    assertTrue(NS.IsItemIgnored({ itemID = 1003, itemLevel = 45, itemSuffix = 0 }), "Ignoring numeric base itemID must match itemKey")
+
+    local cnt = NS.GetIgnoredCount()
+    assertEq(cnt.permanent, 2)
+    assertEq(cnt.session, 1)
+
+    -- Alt isolation: switching ForeverAuctionUpgradesCharDB keeps session snooze, isolates permanent ignores
+    local mainChar = ForeverAuctionUpgradesCharDB
+    ForeverAuctionUpgradesCharDB = {}
+    assertFalse(NS.IsItemIgnored(key1001), "Alt must NOT inherit main's permanent ignore")
+    assertTrue(NS.IsItemIgnored(key1002), "Session snooze stays active across alt swap in same session")
+    ForeverAuctionUpgradesCharDB = mainChar
+    assertTrue(NS.IsItemIgnored(key1001))
+
+    -- Unignore & ClearIgnoredItems
+    assertTrue(NS.UnignoreItem(1003))
+    assertFalse(NS.IsItemIgnored(1003))
+    assertEq(NS.ClearIgnoredItems(true), 1)
+    assertFalse(NS.IsItemIgnored(key1002))
+    assertTrue(NS.IsItemIgnored(key1001))
+    assertEq(NS.ClearIgnoredItems(false), 1)
+    assertFalse(NS.IsItemIgnored(key1001))
+
+    -- Price snapshots: record, lookup, and 2000-entry cap (oldest-first eviction)
+    assertEq(NS.GetPreviousPrice(key1001), nil)
+    assertTrue(NS.RecordPriceSnapshot(key1001, 15000, 100))
+    assertEq(NS.GetPreviousPrice(key1001), 15000)
+
+    local snaps = ForeverAuctionUpgradesDB.priceSnapshots
+    snaps["1001:42:0"] = nil
+    for i = 1, 2003 do
+        snaps[string.format("%d:40:0", 20000 + i)] = { p = 1000 + i, t = i, s = i }
+    end
+    assertTrue(NS.RecordPriceSnapshot({ itemID = 99999, itemLevel = 40, itemSuffix = 0 }, 7777, 5000))
+    assertEq(NS.GetPreviousPrice({ itemID = 20001, itemLevel = 40, itemSuffix = 0 }), nil, "Oldest snapshot #1 must be evicted")
+    assertEq(NS.GetPreviousPrice({ itemID = 20004, itemLevel = 40, itemSuffix = 0 }), nil, "Oldest snapshot #4 must be evicted")
+    assertEq(NS.GetPreviousPrice({ itemID = 20005, itemLevel = 40, itemSuffix = 0 }), 1005, "Snapshot #5 must survive")
+    assertEq(NS.GetPreviousPrice({ itemID = 99999, itemLevel = 40, itemSuffix = 0 }), 7777)
+    local totalSnaps = 0
+    for _ in pairs(snaps) do totalSnaps = totalSnaps + 1 end
+    assertEq(totalSnaps, 2000, "priceSnapshots must stay capped at 2000")
+end)
+
+test("L2: Scanner:SetAdapter mock seam, browseTruncated (50 pages), and candidatesDropped (1000 cap)", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local sentBrowse = 0
+    local sentMore = 0
+    local fakeAH = {
+        IsThrottledMessageSystemReady = function() return true end,
+        SendBrowseQuery = function() sentBrowse = sentBrowse + 1 end,
+        RequestMoreBrowseResults = function() sentMore = sentMore + 1 end,
+        HasFullBrowseResults = function() return false end,
+        GetBrowseResults = function() return {} end,
+        SendSearchQuery = function() end,
+        MakeItemKey = function(id, ilvl, suffix) return { itemID = id, itemLevel = ilvl or 0, itemSuffix = suffix or 0, battlePetSpeciesID = 0 } end,
+    }
+    NS.Scanner:SetAdapter({ C_AuctionHouse = fakeAH })
+
+    -- 1) 50 browse pages with HasFullBrowseResults=false sets browseTruncated=true
+    assertTrue(NS.Scanner:StartBrowseScan({}, nil, function() end))
+    assertEq(sentBrowse, 1)
+    for page = 1, 50 do
+        NS.Scanner:HandleEvent("AUCTION_HOUSE_BROWSE_RESULTS_ADDED", {
+            { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, minPrice = 10000 + page, totalQuantity = 1 },
+        })
+    end
+    assertFalse(NS.Scanner:IsScanning())
+    assertEq(sentMore, 49, "Should request 49 more pages after initial page 1 (50 total)")
+    assertTrue(NS.Scanner:GetLastScanStats().browseTruncated, "browseTruncated must be true after 50 pages with hasFull=false")
+
+    -- 2) 1002 distinct suffix candidates drops 2 past MAX_DETAIL_CANDIDATES=1000
+    fakeAH.HasFullBrowseResults = function() return true end
+    local batch = {}
+    for i = 1, 1002 do
+        batch[i] = { itemKey = { itemID = 1002, itemLevel = 44, itemSuffix = 1000 + i }, minPrice = 5000 + i, totalQuantity = 1 }
+    end
+    assertTrue(NS.Scanner:StartBrowseScan({ scanMode = "BALANCED" }, nil, function() end))
+    NS.Scanner:HandleEvent("AUCTION_HOUSE_BROWSE_RESULTS_ADDED", batch)
+    local st = NS.Scanner:GetLastScanStats()
+    assertEq(st.detailQueued, 1000)
+    assertEq(st.candidatesDropped, 2, "Should record 2 dropped candidates past 1000 cap")
+    NS.Scanner:Cancel()
+    NS.Scanner:ResetAdapter()
+end)
+
+test("L3: Scanner cross-scan prePruneGainCache numeric gain caching & FLB_CHANGED invalidation", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local getGainCalls = 0
+    local origGetGain = ForeverLevelingBiS_API.GetGain
+    ForeverLevelingBiS_API.GetGain = function(linkOrID, line, opts)
+        getGainCalls = getGainCalls + 1
+        if linkOrID == 5001 then
+            return nil, false
+        end
+        return origGetGain(linkOrID, line, opts)
+    end
+    NS.ItemIntel:InvalidateCache()
+    NS.Scanner:InvalidatePrePruneCache()
+
+    local kPrune = { itemID = 5001, itemLevel = 40, itemSuffix = 901 }
+    Mock.browseResults = { { itemKey = kPrune, minPrice = 5000, totalQuantity = 1 } }
+    Mock.hasFullBrowse = true
+
+    -- Scan 1 calls FLB.GetGain once and prunes 5001
+    NS.Scanner:StartBrowseScan({ scanMode = "BALANCED" }, nil, function() end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+    assertEq(getGainCalls, 1)
+    assertEq(NS.Scanner:GetLastScanStats().prunedByFLB, 1)
+
+    -- Scan 2 hits cross-scan prePruneGainCache -> 0 extra FLB.GetGain calls
+    NS.Scanner:StartBrowseScan({ scanMode = "BALANCED" }, nil, function() end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+    assertEq(getGainCalls, 1, "Second scan must reuse cross-scan prePruneGainCache")
+    assertEq(NS.Scanner:GetLastScanStats().prunedByFLB, 1)
+
+    -- FLB_CHANGED invalidates both ItemIntel and Scanner prePruneGainCache -> re-queries once
+    for i = 1, #Mock.flbChangedListeners do Mock.flbChangedListeners[i]() end
+    NS.Scanner:StartBrowseScan({ scanMode = "BALANCED" }, nil, function() end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+    assertEq(getGainCalls, 2, "FLB_CHANGED must invalidate prePruneGainCache")
+end)
+
+test("L4: Scanner StartWishListScan preserves random-suffix itemString, bypassFilters, and lastWishListSummary", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local bearStr = "item:1002::::::777::40:::::"
+    local bearLink = "|cff0070dd|H" .. bearStr .. "|h[Breastplate of the Bear]|h|r"
+    ForeverLevelingBiS_API.GetWishLists = function()
+        return {
+            {
+                name = "Main List",
+                account = false,
+                items = {
+                    { id = 1002, itemString = bearStr },
+                    { id = 1003 },
+                },
+            },
+            {
+                name = "Alt Shared",
+                account = true,
+                items = {
+                    { id = 1008, by = "AltPriest" },
+                },
+            },
+        }
+    end
+
+    Mock.itemSearchResults["1002:777"] = {
+        { itemKey = { itemID = 1002, itemLevel = 0, itemSuffix = 777 }, itemLink = bearLink, buyoutAmount = 15000, auctionID = 1, quantity = 1 },
+    }
+    Mock.itemSearchResults["1003:0"] = {
+        { itemKey = { itemID = 1003, itemLevel = 0, itemSuffix = 0 }, itemLink = Mock.items[1003].link, buyoutAmount = 90000, auctionID = 2, quantity = 1 },
+    }
+    Mock.itemSearchResults["1008:0"] = {}
+
+    local gotListings, gotSummary
+    -- Pass strict slot/budget filters that would normally hide 1002/1003; bypassFilters=true keeps them visible
+    assertTrue(NS.Scanner:StartWishListScan({
+        slotFilter = "HEAD",
+        minQuality = 4,
+        maxBudgetCopper = 50000,
+        bypassFilters = true,
+    }, nil, function(listings, aborted, summary)
+        assertFalse(aborted)
+        gotListings = listings
+        gotSummary = summary
+    end))
+
+    -- Deliver all 3 queries
+    assertEq(Mock.searchQueries[1].itemKey.itemID, 1002)
+    assertEq(Mock.searchQueries[1].itemKey.itemSuffix, 777, "Wish List scan must preserve random suffix from itemString")
+    fireEvent("ITEM_SEARCH_RESULTS_UPDATED", Mock.searchQueries[1].itemKey)
+
+    assertEq(Mock.searchQueries[2].itemKey.itemID, 1003)
+    fireEvent("ITEM_SEARCH_RESULTS_UPDATED", Mock.searchQueries[2].itemKey)
+
+    assertEq(Mock.searchQueries[3].itemKey.itemID, 1008)
+    fireEvent("ITEM_SEARCH_RESULTS_UPDATED", Mock.searchQueries[3].itemKey)
+
+    assertEq(#gotListings, 2, "bypassFilters=true must keep both listed wish-list items including over-budget 1003")
+    assertEq(gotSummary.total, 3)
+    assertEq(gotSummary.listed, 1, "1002 (15000 <= 50000) is listed")
+    assertEq(gotSummary.overBudget, 1, "1003 (90000 > 50000) is overBudget")
+    assertEq(gotSummary.notListed, 1, "1008 has no active listings")
+
+    local stored = NS.Scanner:GetLastWishListSummary()
+    assertEq(stored.total, 3)
+    assertEq(stored.entries[3].addedBy, "AltPriest")
+    assertTrue(stored.entries[3].isAccount)
+end)
+
+test("L5: Scanner TryReadReplicateSnapshot reads full-scan snapshot with zero SendBrowseQuery calls", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Missing API returns nil, reason
+    local miss, missReason = NS.Scanner:TryReadReplicateSnapshot({})
+    assertEq(miss, nil)
+    assertEq(missReason, "replicate_unavailable")
+
+    -- Empty snapshot returns nil, replicate_empty
+    local repItems = {}
+    local adapter = {
+        GetNumReplicateItems = function() return #repItems end,
+        GetReplicateItemInfo = function(idx)
+            local r = repItems[idx + 1]
+            if not r then return nil end
+            return r.name, nil, r.count, r.quality, true, r.level, nil, 0, 0, r.buyout, r.bid, nil, nil, nil, nil, r.saleStatus, r.itemID, true
+        end,
+        GetReplicateItemLink = function(idx)
+            local r = repItems[idx + 1]
+            return r and r.link or nil
+        end,
+    }
+    NS.Scanner:SetAdapter(adapter)
+    local empty, emptyReason = NS.Scanner:TryReadReplicateSnapshot({})
+    assertEq(empty, nil)
+    assertEq(emptyReason, "replicate_empty")
+
+    -- Populated snapshot filters by budget, quality, level, slot, and sold status
+    repItems = {
+        { name = "Good Helm", count = 1, quality = 2, level = 37, buyout = 15000, bid = 10000, saleStatus = 0, itemID = 1001, link = Mock.items[1001].link },
+        { name = "Too Expensive", count = 1, quality = 2, level = 37, buyout = 90000, bid = 80000, saleStatus = 0, itemID = 1001, link = Mock.items[1001].link },
+        { name = "Sold Item", count = 1, quality = 2, level = 37, buyout = 10000, bid = 10000, saleStatus = 1, itemID = 1001, link = Mock.items[1001].link },
+        { name = "Wrong Slot", count = 1, quality = 3, level = 39, buyout = 12000, bid = 10000, saleStatus = 0, itemID = 1002, link = Mock.items[1002].link },
+    }
+    local listings, meta = NS.Scanner:TryReadReplicateSnapshot({
+        maxBudgetCopper = 50000,
+        minQuality = 2,
+        minLevel = 30,
+        maxLevel = 40,
+        slotFilter = "HEAD",
+    })
+    assertEq(#Mock.browseQueries, 0, "TryReadReplicateSnapshot must never send SendBrowseQuery")
+    assertEq(#listings, 1)
+    assertEq(listings[1].itemID, 1001)
+    assertEq(listings[1].buyoutCopper, 15000)
+    assertTrue(listings[1].fromReplicate)
+    assertEq(meta.totalReplicate, 4)
+    assertEq(meta.matched, 1)
+    assertEq(meta.source, "replicate")
+
+    NS.Scanner:ResetAdapter()
+end)
+
+test("L6: Evaluator persistent per-epoch memoization, normalized dedupe across uniqueIDs/nil links, and ignore filter", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    Mock.getItemInfoCalls = 0
+    Mock.flbGetGainCalls = {}
+
+    local raw = {
+        { itemID = 1001, buyoutCopper = 20000, auctionID = 1, isEstimate = false },
+    }
+    local r1 = NS.Eval:EvaluateListings(raw, { specLine = 1 })
+    assertEq(#r1, 1)
+    local info1 = Mock.getItemInfoCalls
+    local gain1 = #Mock.flbGetGainCalls
+
+    -- Re-evaluating within same epoch skips duplicate GetItemInfo and FLB.GetGain calls
+    local r2 = NS.Eval:EvaluateListings(raw, { specLine = 1 })
+    assertEq(#r2, 1)
+    assertEq(Mock.getItemInfoCalls, info1, "ItemInfo must be memoized across calls in same epoch")
+    assertEq(#Mock.flbGetGainCalls, gain1, "FLB.GetGain must be memoized across calls in same epoch")
+
+    -- InvalidateCache forces fresh lookup
+    NS.Eval:InvalidateCache()
+    NS.Eval:EvaluateListings(raw, { specLine = 1 })
+    assertTrue(Mock.getItemInfoCalls > info1, "InvalidateCache must clear ItemInfo cache")
+
+    -- Normalized dedupe across differing seller uniqueIDs AND nil link
+    local linkA = "|cff1eff00|Hitem:1001::::::0:111111:40:::::|h[Savage Iron Helm]|h|r"
+    local linkB = "|cff1eff00|Hitem:1001::::::0:222222:40:::::|h[Savage Iron Helm]|h|r"
+    local deduped = NS.Eval:EvaluateListings({
+        { itemID = 1001, itemLink = linkA, buyoutCopper = 25000, auctionID = 10, isEstimate = false },
+        { itemID = 1001, itemLink = linkB, buyoutCopper = 15000, auctionID = 11, isEstimate = false },
+        { itemID = 1001, itemLink = nil, buyoutCopper = 15000, auctionID = nil, isEstimate = true },
+    }, { dedupeByItem = true })
+    assertEq(#deduped, 1, "Listings with different uniqueIDs or nil links must dedupe to 1")
+    assertEq(deduped[1].buyoutCopper, 15000)
+    assertEq(deduped[1].auctionID, 11)
+
+    -- Ignore filter excludes ignored item unless includeIgnored=true
+    NS.IgnoreItem(1001, false)
+    local filtered, _, stats = NS.Eval:EvaluateListings(raw, {})
+    assertEq(#filtered, 0)
+    assertEq(stats.filteredByIgnore, 1)
+    local included = NS.Eval:EvaluateListings(raw, { includeIgnored = true })
+    assertEq(#included, 1)
+end)
+
+test("L7: Evaluator equipped comparison, multiSpec specGains + isBestForSlot, Auctionator marketDeltaPct, and session priceDeltaCopper", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Equipped head link exists; ring slot 11 is empty
+    GetInventoryItemLink = function(_, slotID)
+        if slotID == 1 then
+            return "|cff1eff00|Hitem:1006::::::::40:::::|h[Old Helm]|h|r"
+        end
+        return nil
+    end
+
+    -- Soft Auctionator.API.v1
+    Auctionator = {
+        API = {
+            v1 = {
+                GetAuctionPriceByItemLink = function(_, link)
+                    if link == Mock.items[1001].link then return 20000 end
+                    return nil
+                end,
+                GetAuctionAgeByItemLink = function(_, link)
+                    if link == Mock.items[1001].link then return 2 end
+                    return nil
+                end,
+            },
+        },
+    }
+
+    -- Record previous scan snapshot for 1001 at 18000c
+    NS.RecordPriceSnapshot({ itemID = 1001, itemLevel = 0, itemSuffix = 0 }, 18000, 100)
+
+    local res = NS.Eval:EvaluateListings({
+        { itemID = 1001, itemLink = Mock.items[1001].link, buyoutCopper = 13000, auctionID = 1, isEstimate = false },
+        { itemID = 1008, itemLink = Mock.items[1008].link, buyoutCopper = 50000, auctionID = 2, isEstimate = false },
+    }, { multiSpec = true, sortMode = "PRICE" })
+
+    assertEq(#res, 2)
+    -- 1001: equipped, -35% vs Auctionator 20000c, -5000c vs previous 18000c, 2 specGains, isBestForSlot
+    local helm = res[1]
+    assertEq(helm.itemID, 1001)
+    assertFalse(helm.isEmptySlot)
+    assertTrue(helm.equippedLink ~= nil)
+    assertEq(helm.marketPriceCopper, 20000)
+    assertEq(helm.marketDeltaPct, -35)
+    assertEq(helm.marketAgeDays, 2)
+    assertEq(helm.prevPriceCopper, 18000)
+    assertEq(helm.priceDeltaCopper, -5000)
+    assertEq(#helm.specGains, 2)
+    assertEq(helm.specGains[1].gain, 2.0)
+    assertEq(helm.specGains[2].gain, 1.0)
+    assertTrue(helm.isBestForSlot)
+    assertTrue(helm.bestSlotSpecs[1] and helm.bestSlotSpecs[2])
+
+    -- 1008: empty ring slot
+    local ring = res[2]
+    assertTrue(ring.isEmptySlot)
+    assertEq(ring.equippedLink, nil)
+
+    -- RecordScanSnapshots updates stored price
+    assertEq(NS.Eval:RecordScanSnapshots(res, 200), 2)
+    assertEq(NS.GetPreviousPrice({ itemID = 1001, itemLevel = 0, itemSuffix = 0 }), 13000)
+
+    Auctionator = nil
+end)
+
+test("L8: Evaluator:ComputeUpgradeBasket greedy solver (single slot, dual rings/trinkets, 2H vs MH/OH conflict, budget, dedupe)", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local candidates = {
+        -- High gain/copper 2H weapon (10 / 2000 = 0.005)
+        { itemID = 1, equipLoc = "INVTYPE_2HWEAPON", gain = 10, buyoutCopper = 2000, auctionID = 1, name = "Big 2H" },
+        -- MH (4 / 1500 = 0.0026) and OH (3 / 1000 = 0.003) -> blocked by 2H!
+        { itemID = 2, equipLoc = "INVTYPE_WEAPONMAINHAND", gain = 4, buyoutCopper = 1500, auctionID = 2, name = "MH Sword" },
+        { itemID = 3, equipLoc = "INVTYPE_SHIELD", gain = 3, buyoutCopper = 1000, auctionID = 3, name = "Shield" },
+        -- Two competing helms (single slot: only best ratio chosen)
+        { itemID = 4, equipLoc = "INVTYPE_HEAD", gain = 5, buyoutCopper = 1000, auctionID = 4, name = "Helm A" },
+        { itemID = 5, equipLoc = "INVTYPE_HEAD", gain = 8, buyoutCopper = 4000, auctionID = 5, name = "Helm B" },
+        -- Three rings (dual slot cap = 2, and duplicate itemID 6 skipped by dedupe)
+        { itemID = 6, equipLoc = "INVTYPE_FINGER", gain = 4, buyoutCopper = 1000, auctionID = 6, name = "Ring A" },
+        { itemID = 6, equipLoc = "INVTYPE_FINGER", gain = 4, buyoutCopper = 1100, auctionID = 7, name = "Ring A dup" },
+        { itemID = 7, equipLoc = "INVTYPE_FINGER", gain = 3, buyoutCopper = 1000, auctionID = 8, name = "Ring B" },
+        { itemID = 8, equipLoc = "INVTYPE_FINGER", gain = 2, buyoutCopper = 1000, auctionID = 9, name = "Ring C" },
+        -- Expensive boots that blow remaining budget
+        { itemID = 9, equipLoc = "INVTYPE_FEET", gain = 6, buyoutCopper = 5000, auctionID = 10, name = "Pricey Boots" },
+    }
+
+    local basket = NS.Eval:ComputeUpgradeBasket(candidates, 5500)
+    -- Expected picks by ratio DESC:
+    -- 1. Big 2H (0.005, 2000c) -> total 2000, blocks MH & Shield
+    -- 2. Helm A (0.005, 1000c) -> total 3000, blocks Helm B
+    -- 3. Ring A (0.004, 1000c) -> total 4000, ring count 1
+    --    Ring A dup skipped (same itemID)
+    -- 4. Ring B (0.003, 1000c) -> total 5000, ring count 2 (blocks Ring C)
+    --    Pricey Boots skipped (5000 > 500 remaining)
+    assertEq(#basket.items, 4)
+    assertEq(basket.totalCost, 5000)
+    assertEq(basket.totalGain, 22)
+    assertEq(basket.remainingBudget, 500)
+
+    local pickedIDs = {}
+    for i = 1, #basket.items do
+        pickedIDs[basket.items[i].itemID] = true
+    end
+    assertTrue(pickedIDs[1] and pickedIDs[4] and pickedIDs[6] and pickedIDs[7])
+    assertFalse(pickedIDs[2] or pickedIDs[3], "2H must block MH and Shield")
+    assertFalse(pickedIDs[5], "Single HEAD slot must pick only one helm")
+    assertFalse(pickedIDs[8], "Dual FINGER slot must cap at 2 rings")
+    assertFalse(pickedIDs[9], "Over-budget boots must be skipped")
+end)
+
+-- M. Milestone 4: PurchaseFlow (C3) & Session (C6) deep modules & UI integration
+test("M1: PurchaseFlow.ItemKeysMatch canonical matching, FocusInAuctionHouse sort, and double-buy guard", function()
+    resetEnvironment()
+    local NS = loadAddon()
+    local pf = NS.PurchaseFlow
+
+    -- Canonical ItemKeysMatch works with both dot and colon syntax
+    assertTrue(pf.ItemKeysMatch({ itemID = 1002, itemSuffix = 123, itemLevel = 44 }, { itemID = 1002, itemSuffix = 123, itemLevel = 44 }))
+    assertTrue(pf:ItemKeysMatch({ itemID = 1002, itemSuffix = 123, itemLevel = 0 }, { itemID = 1002, itemSuffix = 123, itemLevel = 44 }), "Zero itemLevel acts as wildcard")
+    assertFalse(pf.ItemKeysMatch({ itemID = 1002, itemSuffix = 123, itemLevel = 40 }, { itemID = 1002, itemSuffix = 123, itemLevel = 44 }), "Mismatched positive itemLevels must NOT match")
+    assertFalse(pf.ItemKeysMatch({ itemID = 1002, itemSuffix = 123 }, { itemID = 1002, itemSuffix = 124 }))
+
+    -- FocusInAuctionHouse passes explicit ascending Buyout sort (not empty {})
+    Mock.searchQueries = {}
+    local ok = pf:FocusInAuctionHouse({ itemKey = { itemID = 1001, itemSuffix = 0 } })
+    assertTrue(ok)
+    assertEq(#Mock.searchQueries, 1)
+    assertTrue(#Mock.searchQueries[1].sorts >= 1, "FocusInAuctionHouse must send explicit ascending sort")
+    assertEq(Mock.searchQueries[1].sorts[1].sortOrder, Enum.AuctionHouseSortOrder.Buyout)
+    assertFalse(Mock.searchQueries[1].sorts[1].reverseSort)
+
+    -- Double-buy guard helpers
+    pf:ResetPurchased()
+    assertFalse(pf:IsPurchased(500))
+    assertTrue(pf:MarkPurchased(500))
+    assertTrue(pf:IsPurchased(500))
+    pf:ResetPurchased()
+    assertFalse(pf:IsPurchased(500))
+end)
+
+test("M2: PurchaseFlow:ResolveRow structured outcomes (exact, over_budget, missing) and alternate listings", function()
+    resetEnvironment()
+    local NS = loadAddon()
+    local pf = NS.PurchaseFlow
+    pf:ResetPurchased()
+    AuctionHouseFrame:Show()
+
+    local estRow = { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, itemID = 1001, name = "Savage Iron Helm", isEstimate = true }
+
+    -- 1) Exact with multiple listings
+    Mock.itemSearchResults[1001] = {
+        { itemKey = estRow.itemKey, itemLink = Mock.items[1001].link, buyoutAmount = 30000, auctionID = 101, quantity = 1 },
+        { itemKey = estRow.itemKey, itemLink = Mock.items[1001].link, buyoutAmount = 20000, auctionID = 102, quantity = 1 },
+    }
+    local outExact
+    assertTrue(pf:ResolveRow(estRow, { maxBudgetCopper = 50000, onResult = function(o) outExact = o end }))
+    fireEvent("ITEM_SEARCH_RESULTS_UPDATED", estRow.itemKey)
+    assertEq(outExact.status, "exact")
+    assertEq(outExact.buyoutCopper, 20000)
+    assertEq(outExact.row.auctionID, 102)
+    assertEq(#outExact.listings, 2, "ResolveRow must preserve alternate listings")
+
+    -- 2) Over budget (fixes lying status bug!)
+    local outOver
+    assertTrue(pf:ResolveRow(estRow, { maxBudgetCopper = 15000, onResult = function(o) outOver = o end }))
+    fireEvent("ITEM_SEARCH_RESULTS_UPDATED", estRow.itemKey)
+    assertEq(outOver.status, "over_budget")
+    assertEq(outOver.buyoutCopper, 20000)
+    assertContains(outOver.message, "over your budget")
+
+    -- 3) Missing (all listings already purchased or absent)
+    pf:MarkPurchased(101)
+    pf:MarkPurchased(102)
+    local outMissing
+    assertTrue(pf:ResolveRow(estRow, { maxBudgetCopper = 50000, onResult = function(o) outMissing = o end }))
+    fireEvent("ITEM_SEARCH_RESULTS_UPDATED", estRow.itemKey)
+    assertEq(outMissing.status, "missing")
+    pf:ResetPurchased()
+end)
+
+test("M3: PurchaseFlow:RequestBuy confirmation-gated flow with injected adapter & double-buy prevention", function()
+    resetEnvironment()
+    local NS = loadAddon()
+    local pf = NS.PurchaseFlow
+    pf:ResetPurchased()
+
+    local bids = {}
+    local popups = {}
+    local dialogs = {}
+    local purchasedLog = {}
+    local errorsLog = {}
+    local ahOpen = true
+
+    pf:SetAdapter({
+        C_AuctionHouse = {
+            PlaceBid = function(id, amt) table.insert(bids, { id = id, amt = amt }) end,
+        },
+        StaticPopupDialogs = dialogs,
+        StaticPopup_Show = function(which, t1, t2, data)
+            table.insert(popups, { which = which, data = data })
+        end,
+        isAuctionHouseOpen = function() return ahOpen end,
+    })
+
+    local row = { itemKey = { itemID = 1001, itemSuffix = 0 }, itemID = 1001, name = "Helm", auctionID = 777, buyoutCopper = 25000, isEstimate = false }
+
+    -- RequestBuy shows confirmation popup, NEVER calls PlaceBid
+    local ok = pf:RequestBuy(row, {
+        onPurchased = function(id) table.insert(purchasedLog, id) end,
+        onError = function(msg) table.insert(errorsLog, msg) end,
+    })
+    assertTrue(ok)
+    assertEq(#popups, 1)
+    assertEq(#bids, 0, "RequestBuy must never call PlaceBid")
+
+    -- Clicking Accept inside OnAccept executes PlaceBid once and marks purchased
+    local popupDef = dialogs[pf.POPUP_KEY]
+    popupDef.OnAccept({}, popups[1].data)
+    assertEq(#bids, 1)
+    assertEq(bids[1].id, 777)
+    assertEq(bids[1].amt, 25000)
+    assertEq(purchasedLog[1], 777)
+    assertTrue(pf:IsPurchased(777))
+
+    -- Re-requesting buy on same auctionID is blocked
+    local okDup, errDup = pf:RequestBuy(row, {})
+    assertFalse(okDup)
+    assertContains(errDup, "already purchased")
+
+    -- Even calling OnAccept again is blocked by double-buy guard
+    popupDef.OnAccept({}, popups[1].data)
+    assertEq(#bids, 1)
+
+    pf:ResetAdapter()
+    pf:ResetPurchased()
+end)
+
+test("M4: Session stale-filter hints, RemovePurchasedAuction, ReplaceExactListing(dedupe=false), and HandleFLBChanged", function()
+    resetEnvironment()
+    local NS = loadAddon()
+    local ses = NS.Session
+    ses:Reset()
+
+    -- Stale-filter drift detection
+    ses:CaptureScanFilters({ slotFilter = "HEAD", minQuality = 3, lookAheadLevels = 0, minLevel = 30, maxLevel = 40, maxBudgetCopper = 50000, specLine = 1, scanMode = "BALANCED" })
+    assertEq(ses:GetStaleFilterHint({ slotFilter = "HEAD", minQuality = 3, lookAheadLevels = 0, minLevel = 30, maxLevel = 40, maxBudgetCopper = 50000, specLine = 1, scanMode = "BALANCED" }), nil)
+    local hint = ses:GetStaleFilterHint({ slotFilter = "ALL", minQuality = 2, lookAheadLevels = 0, minLevel = 30, maxLevel = 40, maxBudgetCopper = 50000, specLine = 1, scanMode = "BALANCED" })
+    assertTrue(hint ~= nil and #hint > 0, "Widening slotFilter and lowering minQuality must produce stale-filter hint")
+
+    -- ReplaceExactListing with dedupeByItem=false preserves alternate listings
+    local estA = { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 20000, auctionID = nil, isEstimate = true }
+    local otherB = { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 30000, auctionID = 802, isEstimate = false }
+    ses:SetRawListings({ estA, otherB })
+    local resolvedA = { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 19000, auctionID = 801, isEstimate = false }
+    ses:ReplaceExactListing(estA, resolvedA, { dedupeByItem = false })
+    assertEq(#ses:GetRawListings(), 2, "dedupeByItem=false must preserve alternate listing 802")
+
+    -- RemovePurchasedAuction removes only matching auctionID
+    ses:RemovePurchasedAuction(801)
+    assertEq(#ses:GetRawListings(), 1)
+    assertEq(ses:GetRawListings()[1].auctionID, 802)
+
+    -- HandleFLBChanged invalidates caches and re-evaluates without rescanning
+    local beforeBrowse = #Mock.browseQueries
+    Mock.flbGains[1001].gain = 9.0
+    ses:HandleFLBChanged()
+    assertEq(#Mock.browseQueries, beforeBrowse)
+    assertEq(ses:GetResults()[1].gain, 9.0)
+end)
+
+test("M5: Session:StartBrowseScan opportunistic replicate reuse, fallback, snapshot recording, and deduped alerts", function()
+    resetEnvironment()
+    local NS = loadAddon()
+    local ses = NS.Session
+    ses:Reset()
+
+    local sounds = 0
+    local chats = {}
+    ses:SetAdapter({
+        PlaySound = function() sounds = sounds + 1 end,
+        SOUNDKIT = { READY_CHECK = 1234 },
+        chatFrame = { AddMessage = function(_, msg) table.insert(chats, msg) end },
+    })
+
+    -- Populate replicate snapshot containing wish-listed item 1003 (gain=+10)
+    local repItems = {
+        { name = "Greatsword", count = 1, quality = 3, level = 40, buyout = 25000, bid = 20000, saleStatus = 0, itemID = 1003, link = Mock.items[1003].link },
+    }
+    NS.Scanner:SetAdapter({
+        GetNumReplicateItems = function() return #repItems end,
+        GetReplicateItemInfo = function(idx)
+            local r = repItems[idx + 1]
+            return r.name, nil, r.count, r.quality, true, r.level, nil, 0, 0, r.buyout, r.bid, nil, nil, nil, nil, r.saleStatus, r.itemID, true
+        end,
+        GetReplicateItemLink = function(idx) return repItems[idx + 1].link end,
+    })
+
+    NS.SetOption("reuseReplicate", true)
+    NS.SetOption("bargainAlerts", true)
+    assertTrue(ses:StartBrowseScan({ minQuality = 2, minLevel = 30, maxLevel = 40 }))
+    assertEq(#Mock.browseQueries, 0, "Replicate reuse must avoid SendBrowseQuery")
+    assertEq(#ses:GetResults(), 1)
+    assertEq(ses:GetResults()[1].itemID, 1003)
+    assertEq(NS.GetPreviousPrice({ itemID = 1003, itemLevel = 0, itemSuffix = 0 }), 25000, "Completed scan must record price snapshot")
+    assertEq(sounds, 1, "Wish-list hit should trigger bargain alert sound once")
+    assertTrue(#chats >= 1)
+
+    -- 2nd scan with same item does NOT spam alert again (session-deduped)
+    assertTrue(ses:StartBrowseScan({ minQuality = 2, minLevel = 30, maxLevel = 40 }))
+    assertEq(sounds, 1, "Alert must be deduped per session")
+
+    -- When replicate unavailable, falls back seamlessly to 2-stage SendBrowseQuery
+    NS.Scanner:ResetAdapter()
+    assertTrue(ses:StartBrowseScan({ minQuality = 2, minLevel = 30, maxLevel = 40 }))
+    assertEq(#Mock.browseQueries, 1, "Must fall back to SendBrowseQuery when replicate unavailable")
+    ses:CancelScan()
+    ses:ResetAdapter()
+end)
+
+test("M6: Session:ExportToAuctionator soft integration and UI end-to-end purchase pruning", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Graceful when Auctionator is absent
+    Auctionator = nil
+    local okMiss, errMiss = NS.Session:ExportToAuctionator({ { name = "Sword" } }, "FAU")
+    assertFalse(okMiss)
+    assertTrue(type(errMiss) == "string" and #errMiss > 0)
+
+    -- Soft MultiSearchExact integration
+    local exported = nil
+    Auctionator = {
+        API = {
+            v1 = {
+                MultiSearchExact = function(listName, names)
+                    exported = { listName = listName, names = names }
+                end,
+            },
+        },
+    }
+    local okExp, countExp = NS.Session:ExportToAuctionator({
+        { name = "Savage Iron Helm" },
+        { name = "Savage Iron Helm" },
+        { name = "Greatsword of Valor" },
+    }, "FAU Upgrades")
+    assertTrue(okExp)
+    assertEq(countExp, 2, "Export should dedupe item names")
+    assertEq(exported.listName, "FAU Upgrades")
+    Auctionator = nil
+
+    -- UI end-to-end: buying via popup OnAccept removes purchased auction from UI.results
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+    NS.PurchaseFlow:ResetPurchased()
+    NS.UI.rawListings = {
+        { itemKey = { itemID = 1001, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 12000, auctionID = 9991, isEstimate = false },
+    }
+    NS.UI:RefreshResults()
+    assertEq(#NS.UI.results, 1)
+    assertTrue(NS.UI:RequestBuy(NS.UI.results[1]))
+    local popupDef = StaticPopupDialogs[NS.PurchaseFlow.POPUP_KEY]
+    popupDef.OnAccept({}, Mock.popupsShown[#Mock.popupsShown].data)
+    assertEq(#NS.UI.results, 0, "Purchased auction must be removed from UI.results after OnAccept")
+    assertTrue(NS.PurchaseFlow:IsPurchased(9991))
+    NS.PurchaseFlow:ResetPurchased()
+end)
+
+-- ============================================================================
+-- N. Milestone 5: FilterMenu (C8), Visibility Seam (C9) & Rich UX Features
+-- ============================================================================
+
+test("N1: C8 data-driven FilterMenu seam and deletion of dead Cycle* helpers", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    assertTrue(NS.UI.CycleSpecLine == nil, "CycleSpecLine must be deleted")
+    assertTrue(NS.UI.CycleLookAhead == nil, "CycleLookAhead must be deleted")
+    assertTrue(NS.UI.CycleQuality == nil, "CycleQuality must be deleted")
+    assertTrue(NS.UI.CycleSlotFilter == nil, "CycleSlotFilter must be deleted")
+
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+
+    NS.UI:UpdateAllFilterButtons()
+    assertContains(NS.UI.slotButton:GetText(), "All Slots")
+    assertContains(NS.UI.qualityButton:GetText(), "Uncommon+")
+    assertContains(NS.UI.lookAheadButton:GetText(), "+0 lvls")
+    assertContains(NS.UI.scanModeButton:GetText(), "Balanced")
+    assertContains(NS.UI.depthButton:GetText(), "All")
+
+    NS.UI:SelectFilterValue("slotFilter", "CHEST")
+    assertEq(NS.GetOption("slotFilter"), "CHEST")
+    assertEq(NS.UI.slotButton:GetText(), "Slot: Chest")
+
+    NS.UI:SelectFilterValue("scanMode", "FAST")
+    assertFalse(NS.UI.depthButton:IsEnabled(), "FAST mode disables depth button via unified FilterMenu")
+    assertFalse(NS.UI:OpenFilterDropdown("detailLimit"), "Disabled depth dropdown must not open in FAST mode")
+
+    NS.UI:SelectFilterValue("scanMode", "EXACT")
+    NS.UI:SelectFilterValue("detailLimit", 80)
+    assertTrue(NS.UI.depthButton:IsEnabled())
+    assertEq(NS.UI.depthButton:GetText(), "Depth: 80")
+end)
+
+test("N2: C9 unified Panel Visibility seam and pure Minimap adapter", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Missing DB fallback in Core.lua guarantees GetMinimapDB always returns a table
+    local origDB = ForeverAuctionUpgradesDB
+    ForeverAuctionUpgradesDB = nil
+    local fallback = NS.GetMinimapDB()
+    assertTrue(type(fallback) == "table", "NS.GetMinimapDB must return fallback table when DB absent")
+    ForeverAuctionUpgradesDB = origDB
+
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+    assertTrue(NS.UI:IsAuctionHouseOpen())
+
+    -- SetPanelOpen persists panelOpen option consistently
+    NS.UI:SetPanelOpen(false)
+    assertEq(NS.GetOption("panelOpen"), false)
+    assertFalse(NS.UI.panel:IsShown())
+
+    -- RequestScanFromLauncher re-opens panel, persists panelOpen=true, and starts scan
+    local ok = NS.UI:RequestScanFromLauncher()
+    assertTrue(ok)
+    assertEq(NS.GetOption("panelOpen"), true)
+    assertTrue(NS.UI.panel:IsShown())
+    assertTrue(NS.Scanner:IsScanning())
+    NS.Scanner:Cancel()
+end)
+
+test("N3: Narrow-screen docking avoids AH overlap and reopen button supports drag positioning", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local origGetWidth = UIParent.GetWidth
+    local origGetRight = AuctionHouseFrame.GetRight
+    local origGetLeft = AuctionHouseFrame.GetLeft
+
+    -- Case 1: Plenty of room on right -> scale 1.0, dock RIGHT
+    UIParent.GetWidth = function() return 1920 end
+    AuctionHouseFrame.GetRight = function() return 900 end
+    AuctionHouseFrame.GetLeft = function() return 100 end
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+    assertEq(NS.UI.dockSide, "RIGHT")
+    assertEq(NS.UI.panelScale, 1.0)
+
+    -- Case 2: Tight right side (450px avail) -> still RIGHT but auto-scaled below 1.0
+    UIParent.GetWidth = function() return 1280 end
+    AuctionHouseFrame.GetRight = function() return 822 end
+    AuctionHouseFrame.GetLeft = function() return 20 end
+    NS.UI:UpdateDocking()
+    assertEq(NS.UI.dockSide, "RIGHT")
+    assertTrue(NS.UI.panelScale < 1.0 and NS.UI.panelScale >= 0.65, "Narrow right edge should scale down panel")
+
+    -- Case 3: No room on right, room on left -> dock LEFT
+    UIParent.GetWidth = function() return 1280 end
+    AuctionHouseFrame.GetRight = function() return 1250 end
+    AuctionHouseFrame.GetLeft = function() return 450 end
+    NS.UI:UpdateDocking()
+    assertEq(NS.UI.dockSide, "LEFT")
+
+    -- Draggable reopen button saves offset on DragStop and ignores accidental OnClick after drag
+    NS.UI:SetPanelOpen(false)
+    assertTrue(NS.UI.reopenButton:IsShown())
+    NS.UI.reopenButton.GetPoint = function() return "CENTER", UIParent, "CENTER", 120, -40 end
+    NS.UI.reopenButton:GetScript("OnDragStart")(NS.UI.reopenButton)
+    NS.UI.reopenButton:GetScript("OnDragStop")(NS.UI.reopenButton)
+    assertTrue(NS.UI.reopenOffset ~= nil and NS.UI.reopenOffset.x == 120 and NS.UI.reopenOffset.y == -40)
+    NS.UI.reopenButton:GetScript("OnClick")(NS.UI.reopenButton)
+    assertFalse(NS.UI.panel:IsShown(), "Click immediately after drag must not open panel")
+    NS.UI.reopenButton:GetScript("OnClick")(NS.UI.reopenButton)
+    assertTrue(NS.UI.panel:IsShown(), "Normal click after drag opens panel")
+
+    UIParent.GetWidth = origGetWidth
+    AuctionHouseFrame.GetRight = origGetRight
+    AuctionHouseFrame.GetLeft = origGetLeft
+end)
+
+test("N4: Row click modifiers (Shift chat link, Ctrl dress-up, Right-click ignore, Shift+Right snooze)", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local origShift = IsShiftKeyDown
+    local origCtrl = IsControlKeyDown
+    local origInsert = ChatEdit_InsertLink
+    local origDress = DressUpItemLink
+    local linked, dressed = nil, nil
+    local shiftFlag, ctrlFlag = false, false
+
+    IsShiftKeyDown = function() return shiftFlag end
+    IsControlKeyDown = function() return ctrlFlag end
+    ChatEdit_InsertLink = function(l) linked = l end
+    DressUpItemLink = function(l) dressed = l end
+
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+    NS.UI.rawListings = {
+        { itemKey = { itemID = 1001, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 10000, auctionID = 101, isEstimate = false },
+        { itemKey = { itemID = 1003, itemSuffix = 0 }, itemID = 1003, buyoutCopper = 20000, auctionID = 102, isEstimate = false },
+    }
+    NS.UI:RefreshResults()
+    assertEq(#NS.UI.results, 2)
+
+    local row1 = NS.UI.results[1]
+    local row2 = NS.UI.results[2]
+
+    -- Shift-click inserts chat link
+    shiftFlag = true; ctrlFlag = false
+    NS.UI:HandleRowClick(row1, "LeftButton")
+    assertTrue(linked ~= nil)
+
+    -- Ctrl-click dresses up item
+    shiftFlag = false; ctrlFlag = true
+    NS.UI:HandleRowClick(row1, "LeftButton")
+    assertTrue(dressed ~= nil)
+
+    -- Plain right-click permanently ignores row1
+    shiftFlag = false; ctrlFlag = false
+    NS.UI:HandleRowClick(row1, "RightButton")
+    assertEq(#NS.UI.results, 1, "Ignored item must disappear immediately")
+    local cnt = NS.GetIgnoredCount()
+    assertEq(cnt.permanent, 1)
+
+    -- Shift+right-click session-snoozes row2
+    shiftFlag = true
+    NS.UI:HandleRowClick(row2, "RightButton")
+    assertEq(#NS.UI.results, 0, "Snoozed item must disappear immediately")
+    cnt = NS.GetIgnoredCount()
+    assertEq(cnt.session, 1)
+
+    -- /fau clearignore restores both
+    SlashCmdList["FOREVERAUCTIONUPGRADES"]("clearignore")
+    assertEq(#NS.UI.results, 2)
+
+    IsShiftKeyDown = origShift
+    IsControlKeyDown = origCtrl
+    ChatEdit_InsertLink = origInsert
+    DressUpItemLink = origDress
+end)
+
+test("N5: Clickable column headers, visible Lvl column, wallet affordability dimming & canAffordOnly", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local origMoney = GetMoney
+    GetMoney = function() return 15000 end
+
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+    NS.UI.rawListings = {
+        { itemKey = { itemID = 1001, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 10000, auctionID = 201, isEstimate = false },
+        { itemKey = { itemID = 1003, itemSuffix = 0 }, itemID = 1003, buyoutCopper = 30000, auctionID = 202, isEstimate = false },
+    }
+    NS.UI:RefreshResults()
+    assertEq(NS.UI.activeRowCount, 2)
+    assertFalse(NS.UI.rowPool[1].isUnaffordable)
+    assertTrue(NS.UI.rowPool[2].isUnaffordable, "30000c item must be dimmed when wallet has 15000c")
+    assertTrue(NS.UI.rowPool[1].levelText:GetText() ~= "", "Level column must display item reqLevel")
+
+    -- Clickable +Gain header switches sort mode to GAIN
+    local gainHdr = NS.UI.headerButtons.gain
+    assertTrue(gainHdr ~= nil)
+    gainHdr:GetScript("OnClick")(gainHdr)
+    assertEq(NS.GetOption("sortMode"), "GAIN")
+
+    -- Clickable g/pt header switches sort mode to VALUE
+    NS.UI.headerButtons.cpg:GetScript("OnClick")(NS.UI.headerButtons.cpg)
+    assertEq(NS.GetOption("sortMode"), "VALUE")
+
+    -- canAffordOnly filters out the 30000c item
+    NS.SetOption("canAffordOnly", true)
+    NS.UI:RenderResults()
+    assertEq(NS.UI.activeRowCount, 1, "canAffordOnly must hide unaffordable listings")
+
+    GetMoney = origMoney
+end)
+
+test("N6: Rich tooltip renders equipped/Empty Slot, sources, market delta, session delta, multi-spec & alt WL", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local origTooltip = GameTooltip
+    local lines = {}
+    GameTooltip = {
+        SetOwner = function() lines = {} end,
+        SetHyperlink = function() end,
+        SetItemByID = function() end,
+        SetText = function(_, t) lines[#lines + 1] = tostring(t) end,
+        AddLine = function(_, t) lines[#lines + 1] = tostring(t) end,
+        AddDoubleLine = function(_, l, r) lines[#lines + 1] = tostring(l) .. " " .. tostring(r) end,
+        Show = function() end,
+        Hide = function() end,
+    }
+
+    local fakeFrame = {
+        rowData = {
+            itemID = 9001,
+            name = "Test Blade",
+            itemLink = "|Hitem:9001|h[Test Blade]|h",
+            gain = 5.5,
+            pctGain = 12.3,
+            costPerGain = 2000,
+            buyoutCopper = 11000,
+            isEmptySlot = true,
+            marketPriceCopper = 20000,
+            marketDeltaPct = -45,
+            marketAgeDays = 2,
+            prevPriceCopper = 15000,
+            priceDeltaCopper = -4000,
+            isWishList = true,
+            wishListName = "Alt Gear",
+            wishListAccount = true,
+            wishListBy = "Thrall",
+            vendorPrice = nil,
+            vendorRepBlocked = true,
+            vendorRepText = "Requires Exalted with Stormpike Guard",
+            sourceAlternatives = { { kind = "drop", text = "Deadmines - Rhahk'Zor (5.2%)" } },
+            specGains = { { index = 1, label = "Arms", gain = 5.5 }, { index = 2, label = "Prot", gain = 1.2 } },
+            bestSlotSpecs = { [1] = true },
+        }
+    }
+    NS.UI:ShowRowTooltip(fakeFrame)
+    local joined = table.concat(lines, "\n")
+    assertContains(joined, "Empty Slot")
+    assertContains(joined, "-45%")
+    assertContains(joined, "2d old")
+    assertContains(joined, "Last Scan:")
+    assertContains(joined, "Alt Gear")
+    assertContains(joined, "[Account]")
+    assertContains(joined, "Thrall")
+    assertContains(joined, "Requires Exalted")
+    assertContains(joined, "Deadmines")
+    assertContains(joined, "Arms *")
+
+    GameTooltip = origTooltip
+end)
+
+test("N7: Quick Filter Presets, /fau basket, /fau clearignore, and conditional Auctionator export button", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Presets seam
+    local presets = NS.GetFilterPresets()
+    assertTrue(#presets >= 5)
+    local okApply, applied = NS.ApplyFilterPreset("cheap")
+    assertTrue(okApply and applied.key == "cheap")
+    assertEq(NS.GetOption("canAffordOnly"), false)
+    assertEq(NS.GetOption("maxGold"), 5)
+
+    -- /fau presets command
+    SlashCmdList["FOREVERAUCTIONUPGRADES"]("presets weapons")
+    assertEq(NS.GetOption("includeWeapons"), true)
+    assertEq(NS.GetOption("includeArmor"), false)
+
+    -- Auctionator export button hidden when absent, shown when present
+    Auctionator = nil
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+    assertFalse(NS.UI.exportAuctionatorButton:IsShown())
+
+    local exported = nil
+    Auctionator = {
+        API = {
+            v1 = {
+                MultiSearchExact = function(listName, terms)
+                    exported = { listName = listName, count = #terms }
+                end,
+            },
+        },
+    }
+    NS.ApplyFilterPreset("default")
+    NS.UI.rawListings = {
+        { itemKey = { itemID = 1001, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 10000, auctionID = 301, isEstimate = false },
+    }
+    NS.UI:RefreshResults()
+    assertTrue(NS.UI.exportAuctionatorButton:IsShown())
+    assertTrue(NS.UI.exportAuctionatorButton:IsEnabled())
+    NS.UI.exportAuctionatorButton:GetScript("OnClick")(NS.UI.exportAuctionatorButton)
+    assertTrue(exported ~= nil and exported.count == 1)
+
+    -- /fau basket executes cleanly with active basket plan
+    SlashCmdList["FOREVERAUCTIONUPGRADES"]("basket")
+    assertTrue(NS.UI.rowPool[1].inBasket ~= nil)
+
+    Auctionator = nil
+end)
+
+-- ============================================================================
+-- O. v0.2.0 Polish: Simplified Drawer UI, Scan Speedups & Sort Highlights
+-- ============================================================================
+
+test("O1: Simplified UI & collapsible drawer (default collapsed, ToggleAdvancedDrawer re-anchors, auto-hide single-spec)", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+
+    -- Default collapsed state
+    assertFalse(NS.GetOption("showAdvancedFilters"), "showAdvancedFilters must default to false")
+    assertEq(NS.UI.controlsFrame:GetHeight(), 64, "Primary controls bar must be compact 64px")
+    assertEq(NS.UI.statusBar:GetHeight(), 18, "Dedicated status strip must be 18px")
+    assertEq(NS.UI.advancedPanel:GetHeight(), 86, "Advanced drawer must be 86px")
+    assertFalse(NS.UI.advancedPanel:IsShown(), "advancedPanel must be hidden by default")
+    assertEq(NS.UI.advancedToggleButton:GetText(), "More +", "Closed toggle must read 'More +'")
+    assertFalse(string.find(NS.UI.advancedToggleButton:GetText(), " v", 1, true) ~= nil, "Toggle must NOT contain literal ' v'")
+
+    -- infoStrip anchors beneath statusBar when collapsed
+    assertTrue(#NS.UI.infoStrip._points >= 1)
+    assertEq(NS.UI.infoStrip._points[1][2], NS.UI.statusBar, "infoStrip must anchor to statusBar when drawer collapsed")
+
+    -- Toggle open: shows advancedPanel, updates text, persists option, re-anchors infoStrip beneath advancedPanel
+    local opened = NS.UI:ToggleAdvancedDrawer()
+    assertTrue(opened)
+    assertTrue(NS.GetOption("showAdvancedFilters"))
+    assertTrue(NS.UI.advancedPanel:IsShown())
+    assertEq(NS.UI.advancedToggleButton:GetText(), "Less -")
+    assertEq(NS.UI.infoStrip._points[1][2], NS.UI.advancedPanel, "infoStrip must anchor to advancedPanel when drawer expanded")
+
+    -- Toggle button OnClick closes drawer again
+    NS.UI.advancedToggleButton:GetScript("OnClick")(NS.UI.advancedToggleButton)
+    assertFalse(NS.GetOption("showAdvancedFilters"))
+    assertFalse(NS.UI.advancedPanel:IsShown())
+    assertEq(NS.UI.advancedToggleButton:GetText(), "More +")
+    assertEq(NS.UI.infoStrip._points[1][2], NS.UI.statusBar, "infoStrip must re-anchor back to statusBar when collapsed")
+
+    -- Default mock has 2 spec lines -> specButton & multiSpecCheck shown
+    assertTrue(NS.UI.specButton:IsShown(), "specButton must show when >= 2 spec lines")
+    assertTrue(NS.UI.multiSpecCheck:IsShown(), "multiSpecCheck must show when >= 2 spec lines")
+    assertTrue(NS.UI.multiSpecCheck.label:IsShown(), "multiSpecCheck label must show when >= 2 spec lines")
+
+    -- Single spec line -> specButton & multiSpecCheck auto-hide
+    Mock.flbSpecLines = { { spec = "Arms", setup = "2H", label = "Arms (2H)" } }
+    NS.UI:SyncControlsFromOptions()
+    assertFalse(NS.UI.specButton:IsShown(), "specButton must auto-hide when <= 1 spec line")
+    assertFalse(NS.UI.multiSpecCheck:IsShown(), "multiSpecCheck must auto-hide when <= 1 spec line")
+    assertFalse(NS.UI.multiSpecCheck.label:IsShown(), "multiSpecCheck label must auto-hide when <= 1 spec line")
+
+    -- Restore 2 spec lines -> both reappear
+    Mock.flbSpecLines = {
+        { spec = "Arms", setup = "2H", label = "Arms (2H)" },
+        { spec = "Protection", setup = "1H+Shield", label = "Protection (1H+Shield)" },
+    }
+    NS.UI:UpdateAllFilterButtons()
+    assertTrue(NS.UI.specButton:IsShown(), "specButton must reappear when >= 2 spec lines")
+    assertTrue(NS.UI.multiSpecCheck:IsShown(), "multiSpecCheck must reappear when >= 2 spec lines")
+end)
+
+test("O2: Exact mode Stage 1 non-suffix downgrade pruning keeps wearable random-suffix items", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    Mock.flbGains[4001] = nil                          -- nil (unwearable/non-gear) -> pruned by FLB
+    Mock.flbGains[4002] = { gain = -15.0, score = 1 }  -- negative base gain WITH suffix -> KEPT!
+
+    Mock.browseResults = {
+        { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, minPrice = 10000, totalQuantity = 1 },   -- non-suffix upgrade (+2.0) -> KEPT
+        { itemKey = { itemID = 1006, itemLevel = 35, itemSuffix = 0 }, minPrice = 5000, totalQuantity = 1 },    -- non-suffix downgrade (-1.2) -> PRUNED
+        { itemKey = { itemID = 1007, itemLevel = 40, itemSuffix = 0 }, minPrice = 6000, totalQuantity = 1 },    -- non-suffix below minGain (0.02 < 0.05) -> PRUNED
+        { itemKey = { itemID = 4002, itemLevel = 40, itemSuffix = 702 }, minPrice = 7000, totalQuantity = 1 },  -- wearable suffix with negative base gain -> KEPT!
+        { itemKey = { itemID = 4001, itemLevel = 40, itemSuffix = 701 }, minPrice = 8000, totalQuantity = 1 },  -- nil-gain suffix -> PRUNED by FLB
+    }
+    Mock.hasFullBrowse = true
+
+    NS.Scanner:StartBrowseScan({ scanMode = "EXACT", minGain = 0.05 }, nil, function() end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+
+    -- Drain Stage 2 queue (cheapest-first: 4002 at 7000, then 1001 at 10000)
+    local guard = 0
+    while NS.Scanner:IsScanning() and guard < 10 do
+        guard = guard + 1
+        local lastQ = Mock.searchQueries[#Mock.searchQueries]
+        fireEvent("ITEM_SEARCH_RESULTS_UPDATED", lastQ and lastQ.itemKey)
+    end
+    assertFalse(NS.Scanner:IsScanning(), "EXACT scan should complete after draining Stage 2 queue")
+
+    local queuedIDs = {}
+    for i = 1, #Mock.searchQueries do
+        queuedIDs[Mock.searchQueries[i].itemKey.itemID] = true
+    end
+    assertTrue(queuedIDs[1001], "Non-suffix upgrade 1001 must enter Stage 2 in EXACT mode")
+    assertTrue(queuedIDs[4002], "Wearable random-suffix item 4002 must NOT be pruned on negative base gain")
+    assertFalse(queuedIDs[1006], "Non-suffix downgrade 1006 must be pruned before Stage 2")
+    assertFalse(queuedIDs[1007], "Non-suffix sub-threshold 1007 must be pruned before Stage 2")
+    assertFalse(queuedIDs[4001], "Nil-gain suffix 4001 must be pruned by FLB")
+
+    local st = NS.Scanner:GetLastScanStats()
+    assertEq(st.detailQueued, 2, "Only 1001 and 4002 should enter Stage 2")
+    assertEq(st.prunedByDowngrade, 2, "1006 and 1007 must increment prunedByDowngrade")
+    assertEq(st.prunedByFLB, 1, "4001 must increment prunedByFLB")
+end)
+
+test("O3: Exact cached-suffix downgrade pruning, ignored-item pruning, and Can Afford wallet early-stop", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Seed SuffixCache with a downgrade suffix link (gain=-2.0) and an upgrade suffix link (gain=+6.0)
+    local kBadSuffix = { itemID = 1002, itemLevel = 44, itemSuffix = 801 }
+    local kGoodSuffix = { itemID = 1002, itemLevel = 44, itemSuffix = 802 }
+    local badLink = "|cff0070dd|Hitem:1002::::::801::40:::::|h[Breastplate of the Whale]|h|r"
+    local goodLink = "|cff0070dd|Hitem:1002::::::802::40:::::|h[Breastplate of the Tiger]|h|r"
+    NS.SuffixCache:Set(kBadSuffix, badLink)
+    NS.SuffixCache:Set(kGoodSuffix, goodLink)
+
+    local origGetGain = ForeverLevelingBiS_API.GetGain
+    ForeverLevelingBiS_API.GetGain = function(linkOrID, line, opts)
+        if linkOrID == badLink then return -2.0, false end
+        if linkOrID == goodLink then return 6.0, false end
+        return origGetGain(linkOrID, line, opts)
+    end
+    NS.ItemIntel:InvalidateCache()
+    NS.Scanner:InvalidatePrePruneCache()
+
+    -- Ignore item 1003
+    local kIgnored = { itemID = 1003, itemLevel = 45, itemSuffix = 0 }
+    NS.IgnoreItem(kIgnored, false)
+
+    Mock.browseResults = {
+        { itemKey = kBadSuffix, minPrice = 10000, totalQuantity = 1 },                                       -- cached downgrade -> pruned
+        { itemKey = kIgnored, minPrice = 12000, totalQuantity = 1 },                                         -- ignored -> pruned
+        { itemKey = kGoodSuffix, minPrice = 15000, totalQuantity = 1 },                                      -- cached upgrade -> queued in EXACT
+        { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, minPrice = 30000, totalQuantity = 1 }, -- over wallet (25000) -> early stop!
+    }
+    Mock.hasFullBrowse = false -- verify wallet early-stop prevents pagination
+
+    local origMoney = GetMoney
+    GetMoney = function() return 25000 end
+    NS.SetOption("canAffordOnly", true)
+    local scanOpts = NS.ResolveScanOptions({ scanMode = "EXACT", maxBudgetCopper = 50000 })
+    assertTrue(scanOpts.canAffordOnly)
+    assertEq(scanOpts.walletCopper, 25000)
+
+    NS.Scanner:StartBrowseScan(scanOpts, nil, function() end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+
+    assertEq(Mock.moreBrowseRequests, 0, "Wallet early-stop must halt Stage 1 pagination when minPrice > walletCopper")
+    assertEq(#Mock.searchQueries, 1, "Only cached-upgrade 1002:802 within wallet should enter Stage 2")
+    assertEq(Mock.searchQueries[1].itemKey.itemSuffix, 802)
+
+    local st = NS.Scanner:GetLastScanStats()
+    assertEq(st.prunedByDowngrade, 1, "Cached downgrade suffix must increment prunedByDowngrade")
+    assertEq(st.prunedByIgnore, 1, "Ignored item must increment prunedByIgnore")
+
+    NS.Scanner:Cancel()
+    GetMoney = origMoney
+end)
+
+test("O4: Stage 1 parallel metadata prefetch deduping, replicate SuffixCache warming, and immediate first partial emit", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- 1) Parallel RequestLoadItemData prefetch deduped per unique itemID
+    local kA = { itemID = 1002, itemLevel = 44, itemSuffix = 901 }
+    local kB = { itemID = 1002, itemLevel = 44, itemSuffix = 902 }
+    Mock.browseResults = {
+        { itemKey = kA, minPrice = 10000, totalQuantity = 1 },
+        { itemKey = kB, minPrice = 11000, totalQuantity = 1 },
+        { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, minPrice = 12000, totalQuantity = 1 },
+    }
+    Mock.hasFullBrowse = true
+    Mock.requestedItemLoads = {}
+    Mock.itemSearchResults["1002:901"] = {
+        { itemKey = kA, itemLink = "|cff0070dd|Hitem:1002::::::901::40:::::|h[BP 901]|h|r", buyoutAmount = 10000, auctionID = 1, quantity = 1 },
+    }
+    Mock.itemSearchResults["1002:902"] = {
+        { itemKey = kB, itemLink = "|cff0070dd|Hitem:1002::::::902::40:::::|h[BP 902]|h|r", buyoutAmount = 11000, auctionID = 2, quantity = 1 },
+    }
+
+    local partialCounts = {}
+    -- Test immediate first-result partial emit when Stage 1 produces NO fast-path items (only 1002 suffixes)
+    Mock.browseResults = {
+        { itemKey = kA, minPrice = 10000, totalQuantity = 1 },
+        { itemKey = kB, minPrice = 11000, totalQuantity = 1 },
+    }
+    NS.Scanner:StartBrowseScan({ scanMode = "BALANCED" }, nil, function() end, function(partial)
+        partialCounts[#partialCounts + 1] = #partial
+    end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+
+    -- Verify prefetch deduped itemID 1002 to a single RequestLoadItemData call
+    local loadsFor1002 = 0
+    for i = 1, #Mock.requestedItemLoads do
+        if Mock.requestedItemLoads[i] == 1002 then
+            loadsFor1002 = loadsFor1002 + 1
+        end
+    end
+    assertEq(loadsFor1002, 1, "Stage 1 prefetch must dedupe RequestLoadItemData per unique itemID")
+    assertEq(#partialCounts, 0, "No partial emitted before first upgrade is found")
+
+    -- Delivering first Stage 2 suffix result must emit partial IMMEDIATELY (not wait for 5!)
+    fireEvent("ITEM_SEARCH_RESULTS_UPDATED", kA)
+    assertEq(#partialCounts, 1, "First discovered upgrade must trigger immediate onPartial emit")
+    assertEq(partialCounts[1], 1)
+    NS.Scanner:Cancel()
+
+    -- 2) TryReadReplicateSnapshot warms NS.SuffixCache for suffix ~= 0 items
+    local repSuffixLink = "|cff0070dd|Hitem:1002::::::654::40:::::|h[Replicate Tiger]|h|r"
+    local repItems = {
+        { name = "Replicate Tiger", count = 1, quality = 3, level = 40, buyout = 15000, bid = 10000, saleStatus = 0, itemID = 1002, link = repSuffixLink },
+    }
+    NS.Scanner:SetAdapter({
+        GetNumReplicateItems = function() return #repItems end,
+        GetReplicateItemInfo = function(idx)
+            local r = repItems[idx + 1]
+            return r.name, nil, r.count, r.quality, true, r.level, nil, 0, 0, r.buyout, r.bid, nil, nil, nil, nil, r.saleStatus, r.itemID, true
+        end,
+        GetReplicateItemLink = function(idx) return repItems[idx + 1].link end,
+    })
+    NS.SuffixCache:Clear()
+    local repRes = NS.Scanner:TryReadReplicateSnapshot({ minQuality = 2, minLevel = 30, maxLevel = 45 })
+    assertEq(#repRes, 1)
+    assertEq(NS.SuffixCache:Get({ itemID = 1002, itemLevel = 0, itemSuffix = 654 }), repSuffixLink, "TryReadReplicateSnapshot must warm SuffixCache for suffix ~= 0 links")
+    NS.Scanner:ResetAdapter()
+end)
+
+test("O5: Active column-header sort highlight (PRICE/VALUE/GAIN) and Basket pluralization (1 item vs 2 items)", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+
+    -- Default PRICE highlights Buyout header in gold
+    assertEq(NS.UI.headerButtons.buyout.label:GetText(), "|cffffd100Buyout *|r")
+    assertEq(NS.UI.headerButtons.cpg.label:GetText(), "g/pt")
+    assertEq(NS.UI.headerButtons.gain.label:GetText(), "+Gain")
+
+    -- VALUE highlights g/pt header
+    NS.UI:SetSortMode("VALUE")
+    assertEq(NS.UI.headerButtons.buyout.label:GetText(), "Buyout")
+    assertEq(NS.UI.headerButtons.cpg.label:GetText(), "|cffffd100g/pt *|r")
+    assertEq(NS.UI.headerButtons.gain.label:GetText(), "+Gain")
+
+    -- GAIN highlights +Gain header
+    NS.UI:SetSortMode("GAIN")
+    assertEq(NS.UI.headerButtons.buyout.label:GetText(), "Buyout")
+    assertEq(NS.UI.headerButtons.cpg.label:GetText(), "g/pt")
+    assertEq(NS.UI.headerButtons.gain.label:GetText(), "|cffffd100+Gain *|r")
+
+    -- Basket pluralization: 1 item (singular)
+    NS.SetOption("maxGold", 5)
+    NS.UI.rawListings = {
+        { itemKey = { itemID = 1001, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 10000, auctionID = 1, isEstimate = false },
+    }
+    NS.UI:RefreshResults()
+    assertTrue(NS.UI.infoStrip:IsShown(), "infoStrip must show when basket has 1 item")
+    assertContains(NS.UI.infoStripText:GetText(), "Basket: 1 item ", "Singular basket must say '1 item'")
+    assertFalse(string.find(NS.UI.infoStripText:GetText(), "1 items", 1, true) ~= nil, "Singular basket must NOT say '1 items'")
+
+    -- Basket pluralization: 2 items (plural)
+    NS.UI.rawListings = {
+        { itemKey = { itemID = 1001, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 10000, auctionID = 1, isEstimate = false },
+        { itemKey = { itemID = 1002, itemSuffix = 0 }, itemID = 1002, buyoutCopper = 20000, auctionID = 2, isEstimate = false },
+    }
+    NS.UI:RefreshResults()
+    assertTrue(NS.UI.infoStrip:IsShown(), "infoStrip must show when basket has 2 items")
+    assertContains(NS.UI.infoStripText:GetText(), "Basket: 2 items ", "Plural basket must say '2 items'")
+end)
+
+test("O6: Can Afford and Max Gold are mutually exclusive (wallet overrides Max Gold & disables input)", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    local origMoney = GetMoney
+    GetMoney = function() return 120000 end -- 12g wallet
+
+    AuctionHouseFrame:Show()
+    fireEvent("AUCTION_HOUSE_SHOW")
+
+    NS.SetOption("maxGold", 5) -- 5g Max Gold
+    NS.SetOption("canAffordOnly", false)
+    NS.UI:SyncControlsFromOptions()
+    assertTrue(NS.UI.maxGoldEdit:IsEnabled(), "Max Gold input must be enabled when Can Afford is off")
+
+    local evalOff = NS.ResolveEvalOptions()
+    assertEq(evalOff.maxBudgetCopper, 50000, "Max Gold (5g) drives eval budget when Can Afford is off")
+    local scanOff = NS.ResolveScanOptions()
+    assertEq(scanOff.maxBudgetCopper, 50000, "Max Gold (5g) drives scan budget when Can Afford is off")
+
+    -- Feed a 8g upgrade (between 5g Max Gold and 12g wallet)
+    NS.UI.rawListings = {
+        { itemKey = { itemID = 1001, itemSuffix = 0 }, itemID = 1001, buyoutCopper = 80000, auctionID = 1, isEstimate = false },
+    }
+    NS.UI:RefreshResults()
+    assertEq(NS.UI.activeRowCount, 0, "8g item must be filtered out when Max Gold=5g and Can Afford is off")
+
+    -- Check Can Afford: wallet (12g) overrides Max Gold (5g) and disables Max Gold input
+    NS.UI.canAffordCheck:SetChecked(true)
+    NS.UI.canAffordCheck:GetScript("OnClick")(NS.UI.canAffordCheck)
+    assertEq(NS.GetOption("canAffordOnly"), true)
+    assertFalse(NS.UI.maxGoldEdit:IsEnabled(), "Max Gold input must be disabled when Can Afford is on")
+    assertEq(NS.ResolveEvalOptions().maxBudgetCopper, 120000, "Wallet (12g) drives eval budget when Can Afford is on")
+    assertEq(NS.ResolveScanOptions().maxBudgetCopper, 120000, "Wallet (12g) drives scan budget when Can Afford is on")
+    assertEq(NS.UI.activeRowCount, 1, "8g item MUST show when Can Afford is on with 12g wallet (ignoring Max Gold=5g)")
+
+    -- Stale-filter hint warns when toggling Can Afford widens effective budget
+    NS.Session:CaptureScanFilters({ maxGold = 5, canAffordOnly = false, maxBudgetCopper = 50000 })
+    local hint = NS.Session:GetStaleFilterHint()
+    assertTrue(hint ~= nil and string.find(hint, "budget", 1, true) ~= nil, "Expected budget stale-filter hint when Can Afford widens cap")
+
+    -- Uncheck Can Afford: Max Gold (5g) takes back over and re-enables input
+    NS.UI.canAffordCheck:SetChecked(false)
+    NS.UI.canAffordCheck:GetScript("OnClick")(NS.UI.canAffordCheck)
+    assertTrue(NS.UI.maxGoldEdit:IsEnabled(), "Max Gold input must re-enable when Can Afford is unchecked")
+    assertEq(NS.UI.activeRowCount, 0, "8g item must hide again when Max Gold=5g resumes")
+
+    -- When wallet (2.5g) is lower than Max Gold (5g), Can Afford uses wallet (2.5g)
+    GetMoney = function() return 25000 end
+    NS.SetOption("canAffordOnly", true)
+    assertEq(NS.ResolveScanOptions().maxBudgetCopper, 25000, "Lower wallet (2.5g) drives scan budget when Can Afford is on")
+
+    GetMoney = origMoney
+end)
+
+test("O7: Unsorted/alphabetical browse stream skips over-budget items without halting Stage 1 pagination", function()
+    resetEnvironment()
+    local NS = loadAddon()
+
+    -- Simulate WoW: Forever returning browse pages alphabetically (non-monotonic prices),
+    -- where an early item (15g) exceeds wallet (10g27s75c) before Keeper's Woolies (2g4s) on page 2.
+    Mock.browseResults = {
+        { itemKey = { itemID = 1001, itemLevel = 42, itemSuffix = 0 }, minPrice = 48000, totalQuantity = 1 },
+        { itemKey = { itemID = 1002, itemLevel = 44, itemSuffix = 0 }, minPrice = 84400, totalQuantity = 1 },
+        { itemKey = { itemID = 1003, itemLevel = 45, itemSuffix = 0 }, minPrice = 11500, totalQuantity = 1 }, -- drop proves non-monotonic
+        { itemKey = { itemID = 1004, itemLevel = 46, itemSuffix = 0 }, minPrice = 150000, totalQuantity = 1 }, -- exceeds 10g27s75c wallet
+    }
+    Mock.hasFullBrowse = false
+
+    local origReqMore = C_AuctionHouse.RequestMoreBrowseResults
+    C_AuctionHouse.RequestMoreBrowseResults = function()
+        Mock.moreBrowseRequests = Mock.moreBrowseRequests + 1
+        table.insert(Mock.browseResults, { itemKey = { itemID = 14668, itemLevel = 47, itemSuffix = 0 }, minPrice = 20400, totalQuantity = 1 }) -- Keeper's Woolies
+        Mock.hasFullBrowse = true
+        fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+    end
+
+    local listings, aborted
+    NS.Scanner:StartBrowseScan({ maxBudgetCopper = 102775, canAffordOnly = true, walletCopper = 102775 }, nil, function(l, a)
+        listings = l
+        aborted = a
+    end)
+    fireEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+
+    C_AuctionHouse.RequestMoreBrowseResults = origReqMore
+
+    assertFalse(aborted)
+    assertEq(Mock.moreBrowseRequests, 1, "Unsorted browse stream MUST continue paginating past early over-budget items")
+    local st = NS.Scanner:GetLastScanStats()
+    assertFalse(st.browsePriceSorted, "Non-monotonic stream must record browsePriceSorted=false")
+
+    local foundWoolies = false
+    local foundOverBudget = false
+    for i = 1, #listings do
+        if listings[i].itemID == 14668 then foundWoolies = true end
+        if listings[i].itemID == 1004 then foundOverBudget = true end
+    end
+    assertTrue(foundWoolies, "Keeper's Woolies (2g4s) on page 2 MUST be captured")
+    assertFalse(foundOverBudget, "Over-budget 15g item MUST still be filtered out")
 end)
 
 -- ============================================================================
