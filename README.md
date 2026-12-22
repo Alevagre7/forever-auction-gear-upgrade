@@ -22,6 +22,18 @@ Find the cheapest, best-value, or biggest leveling gear upgrades currently liste
 
 ---
 
+## Screenshots
+
+| Side-Docked Beside the Auction House | Compact Everyday View & Upgrade Basket |
+| :---: | :---: |
+| ![Side-docked beside AuctionHouseFrame](assets/screenshots/ah-docked.jpg) | ![Compact 2-row toolbar with Upgrade Basket and Can Afford](assets/screenshots/panel-compact.jpg) |
+
+| Expanded `More +` Drawer & Auctionator Export | Docked `Upgrades` Reopen Button |
+| :---: | :---: |
+| ![Expanded filters drawer with Scan Mode, Depth, Presets, and Send to Auctionator](assets/screenshots/panel-advanced.jpg) | ![Compact Upgrades reopen button beside AuctionHouseFrame](assets/screenshots/ah-reopen-button.jpg) |
+
+---
+
 ## Features
 
 - **Side-Docked AH Companion Panel, Reopen Button & Minimap Icon:** Docks cleanly beside Blizzard's `AuctionHouseFrame` (avoiding fragile native AH tab injection that conflicts with Auctionator or TSM). Closing the panel (`X`) at the AH reveals a compact docked **`Upgrades`** reopen button right beside `AuctionHouseFrame`. Also registers a standard **`LibDataBroker-1.1` + `LibDBIcon-1.0` Minimap Button** (automatically grouped inside **EllesmereUI** and other minimap button collectors; Left-click toggles the panel, Right-click scans at the AH, `/fau minimap` toggles visibility) plus the WoW **Minimap Addon Compartment** icon and `/fau` command.
@@ -240,10 +252,15 @@ GitHub Actions (`.github/workflows/release.yml`) will automatically:
 │   ├── 0001-confirmation-gated-purchasing.md
 │   ├── 0002-runtime-only-flb-api.md
 │   └── 0003-side-docked-panel.md
-├── assets/                         # GitHub / CurseForge branding PNGs (excluded from release zip)
+├── assets/                         # GitHub / CurseForge branding & screenshots (excluded from release zip)
 │   ├── banner.png                  # 1280x720 hero banner
 │   ├── curseforge-logo.png         # 400x400 CurseForge project logo
-│   └── emblem.png                  # 256x256 compact emblem
+│   ├── emblem.png                  # 256x256 compact emblem
+│   └── screenshots/                # In-game UI screenshots for README & CurseForge gallery
+│       ├── ah-docked.jpg
+│       ├── panel-compact.jpg
+│       ├── panel-advanced.jpg
+│       └── ah-reopen-button.jpg
 ├── scripts/
 │   ├── install-local.sh            # Linux/macOS/WSL symlink helper
 │   └── install-local.ps1           # Windows directory junction helper
