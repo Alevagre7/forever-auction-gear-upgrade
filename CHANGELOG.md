@@ -2,6 +2,11 @@
 
 All notable changes to **Forever Auction Upgrades** are documented in this file.
 
+## [v0.2.1] - 2026-12-28
+
+### Changed
+- **Removed Row Right-Click Ignore/Snooze (`UI.lua`):** Right-clicking an upgrade row no longer ignores or snoozes items (preventing accidental hiding of upgrades); rows now register left-clicks only (`Shift-Click` to link in chat, `Ctrl-Click` to dress up), and the tooltip hint was updated accordingly.
+
 ## [v0.2.0] - 2026-12-21
 
 Major architecture deepening, bug-fix, player-feature, and safety/CI release for **World of Warcraft: Forever** (`16001`).
